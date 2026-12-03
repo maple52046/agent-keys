@@ -98,7 +98,7 @@ def run(host: str, env: dict[str, str], plan: LaunchPlan, argv: list[str], tmux:
         raise AgentKeysError(f"could not stage the credential on {host}: {detail[-1] if detail else stage.returncode}")
     if tmux:
         launch = f"tmux new-session -d -s {shlex.quote(tmux)} sh {BASE}/{token}/run.sh"
-        proc = subprocess.run(["ssh", "-o", "BatchMode=yes", "-T", host, launch], check=False)
+        proc = subprocess.run(["ssh", "-o", "BatchMode=yes", "-T", host, launch], stdin=subprocess.DEVNULL, check=False)
         if proc.returncode == 0:
             print(f"started in tmux session {tmux} on {host}; attach with: ssh -t {host} tmux attach -t {tmux}")
         else:
@@ -115,6 +115,7 @@ def _discard(host: str, token: str) -> None:
     """Best effort: remove a staged directory whose command never started."""
     subprocess.run(
         ["ssh", "-o", "BatchMode=yes", "-T", host, f"rm -rf {BASE}/{token}"],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         check=False,
     )
