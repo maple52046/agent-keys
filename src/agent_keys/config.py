@@ -7,7 +7,7 @@ from . import paths, tomlw
 from .errors import AgentKeysError
 from .fsutil import write_private
 
-TRUST_LEVELS = ("enrolled", "push")
+TRUST_LEVELS = ("enrolled", "push", "broker")
 
 
 @dataclass

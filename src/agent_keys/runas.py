@@ -1,12 +1,13 @@
 """runas: run a command with a credential applied."""
 
 import os
+import shutil
 import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import __version__, config, defaults, fsutil, launch, paths, policy, providers, remote, store, tools
+from . import __version__, broker, config, defaults, fsutil, launch, paths, policy, providers, remote, store, tools
 from .errors import AgentKeysError, UsageError
 
 USAGE = """\
@@ -105,7 +106,7 @@ def parse(argv: list[str]) -> Options:
         i += 1
     rest = argv[i:]
     explicit_allowed = opts.credential is None and not opts.none and not opts.shim
-    if explicit_allowed and len(rest) > 1 and store.exists(rest[0]):
+    if explicit_allowed and len(rest) > 1 and _names_credential(rest[0]):
         opts.credential = rest.pop(0)
     opts.command = rest
     if opts.credential and opts.none:
@@ -117,13 +118,33 @@ def parse(argv: list[str]) -> Options:
     return opts
 
 
+def _names_credential(word: str) -> bool:
+    """Whether the first word is a credential: one in the local store, or one a configured broker may hold."""
+    if store.exists(word):
+        return True
+    if not store.NAME_RE.match(word) or shutil.which(word):
+        return False
+    return bool(config.load().broker.get("ssh"))
+
+
+def obtain(name: str, cfg: config.Config) -> tuple[providers.Provider, dict[str, dict[str, str]], str]:
+    """The provider, variable overrides and secret of a credential, from the local store or the broker."""
+    if store.exists(name):
+        meta = store.load_meta(name)
+        return providers.get(meta.provider), cfg.provider_vars, store.read_secret(name)
+    if alias := cfg.broker.get("ssh"):
+        _meta, provider, broker_vars, secret = broker.fetch(alias, name)
+        overrides = {provider.name: broker_vars | cfg.provider_vars.get(provider.name, {})}
+        return provider, overrides, secret
+    store.load_meta(name)
+    raise AgentKeysError(f"no credential named {name!r}")
+
+
 def run_remote(opts: Options, cfg: config.Config, tool: str | None, name: str, source: str) -> int:
     host = opts.on or ""
-    meta = store.load_meta(name)
-    provider = providers.get(meta.provider)
+    provider, _, secret = obtain(name, cfg)
     node = config.find_node(cfg, host)
     values = providers.variables(provider, node.provider_vars if node else {})
-    secret = store.read_secret(name)
     plan = launch.build(provider, tool, secret, opts.env_vars, remote.remote_file_path, values)
     env = dict(plan.env)
     env["AGENT_KEYS_ACTIVE"] = name
@@ -175,9 +196,7 @@ def run(opts: Options) -> int:
             return 0
         os.execv(executable, opts.command)
 
-    meta = store.load_meta(name)
-    provider = providers.get(meta.provider)
-    secret = store.read_secret(name)
+    provider, overrides, secret = obtain(name, cfg)
 
     run_dir: Path | None = None
 
@@ -188,7 +207,7 @@ def run(opts: Options) -> int:
             run_dir = Path(tempfile.mkdtemp(prefix=f"{name}-", dir=parent))
         return str(run_dir / file_name)
 
-    values = providers.variables(provider, cfg.provider_vars)
+    values = providers.variables(provider, overrides)
     plan = launch.build(provider, tool, secret, opts.env_vars, file_path, values)
     env = launch.base_env(opts.clean_env)
     env.update(plan.env)

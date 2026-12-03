@@ -174,7 +174,8 @@ echo "synced {len(names)} credential(s) from {hub}"
 def sync(cfg: Config, node_name: str, runner: Runner | None = None) -> str:
     node = get(cfg, node_name)
     if node.trust != "enrolled":
-        raise AgentKeysError(f"node {node.name!r} is a push node; it stores nothing (use runas --on instead)")
+        hint = "use runas --on" if node.trust == "push" else "it fetches credentials from the broker"
+        raise AgentKeysError(f"node {node.name!r} is a {node.trust} node and stores nothing ({hint})")
     if runner is None:
         if not node.ssh:
             raise AgentKeysError(f"node {node.name!r} has no ssh alias; set one with: agent-keys node add ... --ssh")

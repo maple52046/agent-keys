@@ -9,7 +9,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from . import __version__, config, defaults, identity, nodes, paths, providers, store, tools
+from . import __version__, broker, config, defaults, identity, nodes, paths, providers, store, tools
 from .errors import AgentKeysError, UsageError
 from .fsutil import memory_fs_type
 
@@ -441,6 +441,76 @@ def cmd_var_unset(args: argparse.Namespace) -> int:
     return 0
 
 
+def _agent_keys_path() -> str:
+    candidates = [Path(sys.argv[0]).resolve(), Path(__file__).resolve().parents[2] / "bin" / "agent-keys"]
+    found = next((str(c) for c in candidates if c.is_file() and c.name == "agent-keys"), None)
+    found = found or shutil.which("agent-keys")
+    if not found:
+        raise AgentKeysError("cannot find the agent-keys executable; install agent-keys with install.sh")
+    return found
+
+
+def cmd_broker_serve(args: argparse.Namespace) -> int:
+    return broker.serve_main(args.node)
+
+
+def cmd_broker_authorize(args: argparse.Namespace) -> int:
+    cfg = config.load()
+    node = nodes.get(cfg, args.node)
+    if node.trust == "enrolled":
+        print(f"note: {node.name} is an enrolled node; it can use the broker as well as its own copies")
+    key = sys.stdin.read() if args.key == "-" else Path(args.key).expanduser().read_text()
+    line = broker.authorized_keys_line(node.name, key, _agent_keys_path())
+    if not args.install:
+        print(line)
+        print("# append the line above to ~/.ssh/authorized_keys on this machine, or rerun with --install")
+        return 0
+    target = Path.home() / ".ssh" / "authorized_keys"
+    existing = target.read_text() if target.exists() else ""
+    if line in existing.splitlines():
+        print(f"already authorized in {target}")
+        return 0
+    paths.ensure_private_dir(target.parent)
+    with open(target, "a", encoding="utf-8") as fh:
+        fh.write(("" if existing.endswith("\n") or not existing else "\n") + line + "\n")
+    target.chmod(0o600)
+    print(f"authorized {node.name}'s key in {target} (forced command: broker serve --node {node.name})")
+    return 0
+
+
+def cmd_broker_use(args: argparse.Namespace) -> int:
+    if args.clear:
+        broker.use(None)
+        print("broker cleared; runas uses the local store only")
+        return 0
+    if not args.alias:
+        raise UsageError("name the broker's ssh alias, or pass --clear")
+    broker.use(args.alias, args.identity)
+    print(f"runas will ask the broker at {args.alias} for credentials missing here")
+    return 0
+
+
+def cmd_broker_list(_args: argparse.Namespace) -> int:
+    alias = config.load().broker.get("ssh")
+    if not alias:
+        raise UsageError("no broker configured; run: agent-keys broker use <ssh-alias>")
+    for meta in broker.list_remote(alias):
+        print(f"{meta.name:24} {meta.provider:12} {meta.owner:12} {meta.purpose}")
+    return 0
+
+
+def cmd_broker_log(args: argparse.Namespace) -> int:
+    try:
+        lines = broker.audit_log().read_text().splitlines()
+    except OSError:
+        lines = []
+    for line in lines[-args.lines :]:
+        entry = json.loads(line)
+        entry["ts"] = _local_time(entry["ts"])
+        print("{ts}  {node:16} {request:5} {credential:24} {result}  {client}".format(**entry))
+    return 0
+
+
 def cmd_unlock(args: argparse.Namespace) -> int:
     expiry = identity.unlock(identity.parse_duration(args.ttl))
     until = dt.datetime.fromtimestamp(expiry).astimezone().strftime("%Y-%m-%d %H:%M %Z")
@@ -622,6 +692,27 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("name")
     q.add_argument("--node", help=node_help)
     q.set_defaults(func=cmd_var_unset)
+
+    p = sub.add_parser("broker", help="serve credentials to machines over ssh, or fetch them from a hub")
+    bsub = p.add_subparsers(dest="broker_command", metavar="<action>", required=True)
+    q = bsub.add_parser("serve", help="answer one request (the forced command in authorized_keys)")
+    q.add_argument("--node", required=True)
+    q.set_defaults(func=cmd_broker_serve)
+    q = bsub.add_parser("authorize", help="print (or --install) the authorized_keys line for a node's key")
+    q.add_argument("node")
+    q.add_argument("--key", required=True, help="the node's public key file, or - for stdin")
+    q.add_argument("--install", action="store_true", help="append it to ~/.ssh/authorized_keys")
+    q.set_defaults(func=cmd_broker_authorize)
+    q = bsub.add_parser("use", help="on a node: fetch missing credentials from the broker at this ssh alias")
+    q.add_argument("alias", nargs="?")
+    q.add_argument("--identity", help="private key dedicated to the broker (its public key is the authorized one)")
+    q.add_argument("--clear", action="store_true", help="stop using a broker")
+    q.set_defaults(func=cmd_broker_use)
+    q = bsub.add_parser("list", help="on a node: list the credentials the broker grants this machine")
+    q.set_defaults(func=cmd_broker_list)
+    q = bsub.add_parser("log", help="on the hub: show recent broker requests")
+    q.add_argument("-n", "--lines", type=int, default=20)
+    q.set_defaults(func=cmd_broker_log)
 
     p = sub.add_parser("unlock", help="unlock a passphrase-protected identity for a limited time")
     p.add_argument("--ttl", default="8h", help="how long to stay unlocked, such as 30m, 8h or 1d (default 8h)")
