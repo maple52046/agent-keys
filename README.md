@@ -78,6 +78,7 @@ A corporate gateway needs a provider file first; copy
 | `agent-keys providers` / `doctor` / `status` | Inspect providers, the installation, and the identity. |
 | `agent-keys unlock` / `lock` | Unlock a passphrase-protected identity for a limited time, or forget it now. |
 | `agent-keys node add/grant/revoke/sync/rm/list` | Let another machine use a subset of your credentials. |
+| `agent-keys broker serve/authorize/use/list/log` | Serve granted credentials to machines that ask over ssh. |
 | `agent-keys var list/set/unset` | Override a provider variable (such as a gateway URL) on this machine. |
 | `agent-keys default list/set/unset` | Choose the credential a tool uses when none is named. |
 | `agent-keys shim install/uninstall` | Make plain `codex`, `claude` and `agent` use their defaults. |

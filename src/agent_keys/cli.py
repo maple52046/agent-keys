@@ -549,10 +549,11 @@ def cmd_node_list(args: argparse.Namespace) -> int:
 
 
 def cmd_node_grant(args: argparse.Namespace) -> int:
-    added = nodes.grant(config.load(), args.node, args.names)
-    print(
-        f"granted {', '.join(added) or 'nothing new'} to {args.node}; copy them with: agent-keys node sync {args.node}"
-    )
+    cfg = config.load()
+    added = nodes.grant(cfg, args.node, args.names)
+    print(f"granted {', '.join(added) or 'nothing new'} to {args.node}")
+    if cfg.nodes[args.node].trust == "enrolled":
+        print(f"copy them to the node with: agent-keys node sync {args.node}")
     return 0
 
 
