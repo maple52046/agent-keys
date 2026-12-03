@@ -6,7 +6,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import __version__, config, defaults, fsutil, launch, paths, policy, providers, store, tools
+from . import __version__, config, defaults, fsutil, launch, paths, policy, providers, remote, store, tools
 from .errors import AgentKeysError, UsageError
 
 USAGE = """\
@@ -26,6 +26,8 @@ options:
   --env VAR         also put the secret in VAR (repeatable); needed for commands no provider describes
   --allow LIST      limit the credentials the command may use in turn (comma-separated; can only narrow)
   --clean-env       pass only a minimal environment plus the credential
+  --on HOST         run the command on HOST over ssh; HOST stores nothing and needs no agent-keys
+  --tmux NAME       with --on: start the command in a detached tmux session NAME on HOST
   --dry-run         show what would run, with secrets masked, and exit
   -h, --help        show this help
   --version         show the version
@@ -34,9 +36,10 @@ examples:
   runas alice-gateway codex exec "fix the failing test"
   runas bob-cursor agent -p "review this diff"
   runas --env API_KEY ci-token ./deploy.sh
+  runas --on lab-3 --tmux review alice-gateway claude
 """
 
-VALUE_OPTIONS = {"--cred", "--tool", "--env", "--allow"}
+VALUE_OPTIONS = {"--cred", "--tool", "--env", "--allow", "--on", "--tmux"}
 
 
 @dataclass
@@ -49,6 +52,8 @@ class Options:
     clean_env: bool = False
     dry_run: bool = False
     shim: bool = False
+    on: str | None = None
+    tmux: str | None = None
     command: list[str] = field(default_factory=list)
 
 
@@ -83,6 +88,10 @@ def parse(argv: list[str]) -> Options:
                 opts.env_vars.append(value)
             elif name == "--allow":
                 opts.allow = [v.strip() for v in value.split(",") if v.strip()]
+            elif name == "--on":
+                opts.on = value
+            elif name == "--tmux":
+                opts.tmux = value
         elif name == "--none":
             opts.none = True
         elif name == "--clean-env":
@@ -101,7 +110,39 @@ def parse(argv: list[str]) -> Options:
     opts.command = rest
     if opts.credential and opts.none:
         raise UsageError("--none cannot be combined with a credential")
+    if opts.tmux and not opts.on:
+        raise UsageError("--tmux needs --on HOST")
+    if opts.on and (opts.none or opts.shim or opts.clean_env):
+        raise UsageError("--on cannot be combined with --none, --shim or --clean-env")
     return opts
+
+
+def run_remote(opts: Options, cfg: config.Config, tool: str | None, name: str, source: str) -> int:
+    host = opts.on or ""
+    meta = store.load_meta(name)
+    provider = providers.get(meta.provider)
+    node = config.find_node(cfg, host)
+    values = providers.variables(provider, node.provider_vars if node else {})
+    secret = store.read_secret(name)
+    plan = launch.build(provider, tool, secret, opts.env_vars, remote.remote_file_path, values)
+    env = dict(plan.env)
+    env["AGENT_KEYS_ACTIVE"] = name
+    current = policy.allowed()
+    if opts.allow is not None or current is not None:
+        env[policy.VAR] = policy.narrow(opts.allow if opts.allow is not None else sorted(current or []))
+    argv = [opts.command[0], *plan.args, *opts.command[1:]]
+    if opts.dry_run:
+        print(f"credential: {name} ({source}; provider {provider.name}, tool {tool or 'generic'})")
+        if not node:
+            print(f"note:       {host} is not a registered node; provider variables use their defaults")
+        for key in sorted(env):
+            shown = "<secret>" if key in plan.secret_env else env[key]
+            print(f"env:        {key}={shown}")
+        for line in remote.describe(host, argv, opts.tmux):
+            print(line)
+        return 0
+    store.record_use(name, f"{tool or os.path.basename(opts.command[0])} on {host}")
+    return remote.run(host, env, plan, argv, opts.tmux)
 
 
 def run(opts: Options) -> int:
@@ -110,6 +151,13 @@ def run(opts: Options) -> int:
     cfg = config.load()
     command = opts.command[0]
     tool = opts.tool or tools.tool_for_command(command, cfg)
+    if opts.on:
+        name, source = opts.credential, "explicit"
+        if not name:
+            name, source = defaults.resolve(tool, Path.cwd(), cfg)
+        if not name:
+            raise UsageError(f"--on needs a credential and {tool or 'the command'} has no default ({source})")
+        return run_remote(opts, cfg, tool, name, source)
     executable = tools.find_executable(command, defaults.shim_dirs(cfg))
     if defaults.is_shim(executable):
         raise AgentKeysError(f"{executable} is an agent-keys shim outside the shim directory; remove it from PATH")

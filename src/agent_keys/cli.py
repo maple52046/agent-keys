@@ -398,14 +398,22 @@ def cmd_shim_uninstall(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _var_scope(cfg: config.Config, node_name: str | None) -> tuple[dict[str, dict[str, str]], str]:
+    """Where variable overrides live: this machine's config, or a node's entry for runas --on."""
+    if node_name:
+        return nodes.get(cfg, node_name).provider_vars, f"node {node_name}"
+    return cfg.provider_vars, "this machine"
+
+
 def cmd_var_list(args: argparse.Namespace) -> int:
     cfg = config.load()
+    scope, label = _var_scope(cfg, args.node)
     for provider in providers.load_all().values():
         if args.provider and provider.name != args.provider:
             continue
-        overrides = cfg.provider_vars.get(provider.name, {})
-        for name, value in providers.variables(provider, cfg.provider_vars).items():
-            origin = "this machine" if name in overrides else "default"
+        overrides = scope.get(provider.name, {})
+        for name, value in providers.variables(provider, scope).items():
+            origin = label if name in overrides else "default"
             print(f"{provider.name}.{name} = {value}  ({origin})")
     return 0
 
@@ -417,17 +425,19 @@ def cmd_var_set(args: argparse.Namespace) -> int:
         raise UsageError(f"provider {provider.name} has no variable {args.name!r} (variables: {known})")
     providers.validate_var_value(provider.name, args.name, args.value)
     cfg = config.load()
-    cfg.provider_vars.setdefault(provider.name, {})[args.name] = args.value
+    scope, label = _var_scope(cfg, args.node)
+    scope.setdefault(provider.name, {})[args.name] = args.value
     config.save(cfg)
-    print(f"{provider.name}.{args.name} = {args.value} on this machine")
+    print(f"{provider.name}.{args.name} = {args.value} on {label}")
     return 0
 
 
 def cmd_var_unset(args: argparse.Namespace) -> int:
     cfg = config.load()
-    removed = cfg.provider_vars.get(args.provider, {}).pop(args.name, None)
+    scope, label = _var_scope(cfg, args.node)
+    removed = scope.get(args.provider, {}).pop(args.name, None)
     config.save(cfg)
-    print(f"{args.provider}.{args.name} reset to its default" if removed is not None else "nothing to unset")
+    print(f"{args.provider}.{args.name} reset to its default on {label}" if removed is not None else "nothing to unset")
     return 0
 
 
@@ -596,17 +606,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("var", help="provider variables overridden on this machine (such as a gateway URL)")
     vsub = p.add_subparsers(dest="var_command", metavar="<action>", required=True)
+    node_help = "the value runas --on uses for this registered node instead of this machine"
     q = vsub.add_parser("list", help="show provider variables and where their values come from")
     q.add_argument("provider", nargs="?")
+    q.add_argument("--node", help=node_help)
     q.set_defaults(func=cmd_var_list)
-    q = vsub.add_parser("set", help="override a provider variable on this machine")
+    q = vsub.add_parser("set", help="override a provider variable on this machine (or for a node)")
     q.add_argument("provider")
     q.add_argument("name")
     q.add_argument("value")
+    q.add_argument("--node", help=node_help)
     q.set_defaults(func=cmd_var_set)
     q = vsub.add_parser("unset", help="return a provider variable to its default")
     q.add_argument("provider")
     q.add_argument("name")
+    q.add_argument("--node", help=node_help)
     q.set_defaults(func=cmd_var_unset)
 
     p = sub.add_parser("unlock", help="unlock a passphrase-protected identity for a limited time")
