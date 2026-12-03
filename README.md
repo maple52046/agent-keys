@@ -42,6 +42,8 @@ runas bob-cursor agent -p "summarise the open TODOs"
 runas --dry-run alice-gateway claude -p hi        # see what would be injected, secrets masked
 ```
 
+To use credentials on other machines, see [`docs/nodes.md`](docs/nodes.md).
+
 A corporate gateway needs a provider file first; copy
 [`examples/providers/apim-gateway.toml`](examples/providers/apim-gateway.toml) to
 `~/.config/agent-keys/providers.d/` and adjust it. [`docs/providers.md`](docs/providers.md) describes the format.
@@ -71,6 +73,9 @@ A corporate gateway needs a provider file first; copy
 | `agent-keys reveal` | Print a secret, for the rare manual setup that needs it. Asks for confirmation. |
 | `agent-keys edit` / `rm` | Change metadata, or delete a credential (deleting does not revoke it). |
 | `agent-keys providers` / `doctor` / `status` | Inspect providers, the installation, and the identity. |
+| `agent-keys unlock` / `lock` | Unlock a passphrase-protected identity for a limited time, or forget it now. |
+| `agent-keys node add/grant/revoke/sync/rm/list` | Let another machine use a subset of your credentials. |
+| `agent-keys var list/set/unset` | Override a provider variable (such as a gateway URL) on this machine. |
 
 Run any command with `--help` for details.
 
