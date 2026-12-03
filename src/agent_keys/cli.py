@@ -4,11 +4,12 @@ import argparse
 import datetime as dt
 import getpass
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
 
-from . import __version__, config, identity, nodes, paths, providers, store
+from . import __version__, config, defaults, identity, nodes, paths, providers, store, tools
 from .errors import AgentKeysError, UsageError
 from .fsutil import memory_fs_type
 
@@ -302,6 +303,98 @@ def cmd_status(_args: argparse.Namespace) -> int:
     print(f"store:       {paths.creds_dir()} ({len(store.names())} credentials)")
     if cfg.nodes:
         print(f"nodes:       {', '.join(sorted(cfg.nodes))}")
+    if cfg.defaults:
+        print("defaults:    " + ", ".join(f"{k}={v}" for k, v in sorted(cfg.defaults.items())))
+    if cfg.shim_dir:
+        on_path = cfg.shim_dir in os.environ.get("PATH", "").split(":")
+        print(f"shims:       {cfg.shim_dir} ({'on PATH' if on_path else 'not on PATH'})")
+    return 0
+
+
+def cmd_default_list(args: argparse.Namespace) -> int:
+    cfg = config.load()
+    rows = []
+    for tool in sorted(tools.table(cfg)):
+        name, source = defaults.resolve(tool, Path.cwd(), cfg)
+        rows.append({"tool": tool, "credential": name or "", "source": source})
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    for row in rows:
+        print(f"{row['tool']:10} {row['credential'] or '(none: own login)':28} {row['source']}")
+    return 0
+
+
+def cmd_default_set(args: argparse.Namespace) -> int:
+    cfg = config.load()
+    if args.tool not in tools.table(cfg):
+        raise UsageError(f"unknown tool {args.tool!r}; known: {', '.join(sorted(tools.table(cfg)))}")
+    if args.credential != defaults.NONE:
+        meta = store.load_meta(args.credential)
+        if args.tool not in providers.get(meta.provider).tools:
+            raise UsageError(f"provider {meta.provider} of {args.credential} has no adapter for {args.tool}")
+    cfg.defaults[args.tool] = args.credential
+    config.save(cfg)
+    print(f"default for {args.tool}: {args.credential}")
+    return 0
+
+
+def cmd_default_unset(args: argparse.Namespace) -> int:
+    cfg = config.load()
+    removed = cfg.defaults.pop(args.tool, None)
+    config.save(cfg)
+    print(f"default for {args.tool} removed" if removed is not None else f"no default was set for {args.tool}")
+    return 0
+
+
+def _runas_path() -> str:
+    candidates = [Path(sys.argv[0]).resolve().parent / "runas", Path(__file__).resolve().parents[2] / "bin" / "runas"]
+    found = next((str(c) for c in candidates if c.is_file()), None) or shutil.which("runas")
+    if not found:
+        raise AgentKeysError("cannot find the runas executable; install agent-keys with install.sh")
+    if "'" in found:
+        raise AgentKeysError(f"the path of runas contains a quote: {found}")
+    return found
+
+
+def cmd_shim_install(args: argparse.Namespace) -> int:
+    cfg = config.load()
+    directory = Path(args.dir).expanduser() if args.dir else defaults.default_shim_dir()
+    paths.ensure_private_dir(directory)
+    table = tools.table(cfg)
+    wanted = args.tools or ["codex", "claude", "cursor"]
+    runas = _runas_path()
+    for tool in wanted:
+        if tool not in table:
+            raise UsageError(f"unknown tool {tool!r}")
+        for executable in table[tool]:
+            shim = directory / executable
+            if shim.exists() and not defaults.is_shim(str(shim)):
+                raise AgentKeysError(f"{shim} exists and is not an agent-keys shim")
+            shim.write_text(defaults.shim_script(runas, executable))
+            shim.chmod(0o755)
+            print(f"installed {shim}")
+    cfg.shim_dir = str(directory)
+    config.save(cfg)
+    on_path = any(os.path.realpath(p) == os.path.realpath(directory) for p in os.environ.get("PATH", "").split(":"))
+    if not on_path:
+        print(f'activate the shims by putting this first in PATH (shell profile): export PATH="{directory}:$PATH"')
+    return 0
+
+
+def cmd_shim_uninstall(_args: argparse.Namespace) -> int:
+    cfg = config.load()
+    removed = 0
+    for directory in defaults.shim_dirs(cfg):
+        path = Path(directory)
+        if path.is_dir():
+            for shim in path.iterdir():
+                if defaults.is_shim(str(shim)):
+                    shim.unlink()
+                    removed += 1
+    cfg.shim_dir = ""
+    config.save(cfg)
+    print(f"removed {removed} shim(s); remove the shim directory from PATH as well")
     return 0
 
 
@@ -478,6 +571,28 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("status", help="show identity and store status")
     p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("default", help="default credential per tool")
+    dsub = p.add_subparsers(dest="default_command", metavar="<action>", required=True)
+    q = dsub.add_parser("list", help="show which credential each tool uses here, and why")
+    q.add_argument("--json", action="store_true")
+    q.set_defaults(func=cmd_default_list)
+    q = dsub.add_parser("set", help="set a tool's default in your config ('none' keeps the tool's own login)")
+    q.add_argument("tool")
+    q.add_argument("credential")
+    q.set_defaults(func=cmd_default_set)
+    q = dsub.add_parser("unset", help="remove a tool's default from your config")
+    q.add_argument("tool")
+    q.set_defaults(func=cmd_default_unset)
+
+    p = sub.add_parser("shim", help="shims that make plain `codex`, `claude` and `agent` use their defaults")
+    ssub = p.add_subparsers(dest="shim_command", metavar="<action>", required=True)
+    q = ssub.add_parser("install", help="write shims (default: codex, claude, cursor)")
+    q.add_argument("tools", nargs="*")
+    q.add_argument("--dir", help="shim directory (default: ~/.local/share/agent-keys/shims)")
+    q.set_defaults(func=cmd_shim_install)
+    q = ssub.add_parser("uninstall", help="remove the shims")
+    q.set_defaults(func=cmd_shim_uninstall)
 
     p = sub.add_parser("var", help="provider variables overridden on this machine (such as a gateway URL)")
     vsub = p.add_subparsers(dest="var_command", metavar="<action>", required=True)

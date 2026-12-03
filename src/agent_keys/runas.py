@@ -6,7 +6,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import __version__, config, fsutil, launch, paths, policy, providers, store, tools
+from . import __version__, config, defaults, fsutil, launch, paths, policy, providers, store, tools
 from .errors import AgentKeysError, UsageError
 
 USAGE = """\
@@ -16,10 +16,12 @@ Run <command> with a credential applied. The credential is decrypted when the co
 through its environment (or a private file on tmpfs), never through the command line.
 
 The first argument is taken as the credential when a credential of that name exists; use --cred to be explicit.
+Without one, the tool's default applies (see: agent-keys default list).
 
 options:
   --cred NAME       credential to use
-  --none            run the command without any credential
+  --none            run the command without any credential, ignoring defaults
+  --shim            used by shims: apply the tool's default if there is one, otherwise run the tool unchanged
   --tool TOOL       treat the command as TOOL (codex, claude, cursor, gh, git, ...) instead of guessing
   --env VAR         also put the secret in VAR (repeatable); needed for commands no provider describes
   --allow LIST      limit the credentials the command may use in turn (comma-separated; can only narrow)
@@ -46,6 +48,7 @@ class Options:
     allow: list[str] | None = None
     clean_env: bool = False
     dry_run: bool = False
+    shim: bool = False
     command: list[str] = field(default_factory=list)
 
 
@@ -86,11 +89,14 @@ def parse(argv: list[str]) -> Options:
             opts.clean_env = True
         elif name == "--dry-run":
             opts.dry_run = True
+        elif name == "--shim":
+            opts.shim = True
         else:
             raise UsageError(f"unknown option {arg}; see runas --help")
         i += 1
     rest = argv[i:]
-    if opts.credential is None and not opts.none and len(rest) > 1 and store.exists(rest[0]):
+    explicit_allowed = opts.credential is None and not opts.none and not opts.shim
+    if explicit_allowed and len(rest) > 1 and store.exists(rest[0]):
         opts.credential = rest.pop(0)
     opts.command = rest
     if opts.credential and opts.none:
@@ -104,14 +110,20 @@ def run(opts: Options) -> int:
     cfg = config.load()
     command = opts.command[0]
     tool = opts.tool or tools.tool_for_command(command, cfg)
-    executable = tools.find_executable(command, [cfg.shim_dir])
-    name = opts.credential
+    executable = tools.find_executable(command, defaults.shim_dirs(cfg))
+    if defaults.is_shim(executable):
+        raise AgentKeysError(f"{executable} is an agent-keys shim outside the shim directory; remove it from PATH")
+    name, source = opts.credential, "explicit"
+    if not name and not opts.none:
+        name, source = defaults.resolve(tool, Path.cwd(), cfg)
 
     if not name:
-        if not opts.none:
-            raise UsageError("no credential given; name one, or pass --none to run without")
+        if not (opts.none or opts.shim):
+            hint = f"no default for {tool} ({source})" if tool else "the command is not a known tool"
+            raise UsageError(f"no credential given and {hint}; name one, or pass --none to run without")
         if opts.dry_run:
-            print(f"executable: {executable}\nargv:       {' '.join(opts.command)}\ncredential: none")
+            reason = "--none" if opts.none else f"default for {tool}: {source}"
+            print(f"executable: {executable}\nargv:       {' '.join(opts.command)}\ncredential: none ({reason})")
             return 0
         os.execv(executable, opts.command)
 
@@ -138,7 +150,7 @@ def run(opts: Options) -> int:
     argv = [command, *plan.args, *opts.command[1:]]
 
     if opts.dry_run:
-        print(f"credential: {name} (provider {provider.name}, tool {tool or 'generic'})")
+        print(f"credential: {name} ({source}; provider {provider.name}, tool {tool or 'generic'})")
         for line in launch.describe(plan, argv, executable):
             print(line)
         if run_dir is not None:
