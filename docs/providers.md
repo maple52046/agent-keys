@@ -23,6 +23,16 @@ expect_status = [200]        # default [200]; redirects are not followed and cou
 scopes = "X-OAuth-Scopes"    # recorded as the credential's scopes
 expires = "Example-Token-Expiration"   # first 10 characters recorded as the expiry date
 
+[check.report_json]          # optional: top-level fields of a JSON response body to show
+owner = "login"              # recorded as the owner when none is set
+
+[new]                        # optional: guided creation with agent-keys new <provider> <name>
+url = "https://example.com/tokens/new?scopes={scopes}&description={description}"
+revoke_url = "https://example.com/tokens"
+fine_grained_url = "https://example.com/fine-grained/new"          # used with --fine-grained
+fine_grained_revoke_url = "https://example.com/fine-grained"
+broad_scopes = ["admin"]     # scopes agent-keys audit flags as broad
+
 [env]                        # applied to every command, including unknown ones such as scripts
 EXAMPLE_API_KEY = "{secret}"
 

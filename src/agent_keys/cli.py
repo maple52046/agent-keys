@@ -1,12 +1,14 @@
 """agent-keys: manage encrypted credentials."""
 
 import argparse
+import contextlib
 import datetime as dt
 import getpass
 import json
 import os
 import shutil
 import sys
+import urllib.parse
 from pathlib import Path
 
 from . import __version__, broker, config, defaults, identity, nodes, paths, providers, proxy, store, tools
@@ -211,12 +213,108 @@ def cmd_check(args: argparse.Namespace) -> int:
         print(f"{name}: {state} ({detail}{extra})")
         failed += not result.ok
         if args.update and result.ok and result.report:
-            if "scopes" in result.report:
-                meta.scopes = [s.strip() for s in result.report["scopes"].split(",") if s.strip()]
-            if "expires" in result.report:
-                meta.expires = result.report["expires"][:10]
+            _apply_report(meta, result.report)
             store.save_meta(meta)
     return 1 if failed else 0
+
+
+def _apply_report(meta: store.Meta, report: dict[str, str]) -> None:
+    """Record what a provider check reported: scopes, expiry date, and the account (when no owner is set)."""
+    if "scopes" in report:
+        meta.scopes = [s.strip() for s in report["scopes"].split(",") if s.strip()]
+    if "expires" in report:
+        with contextlib.suppress(UsageError):
+            meta.expires = store.validate_date(report["expires"][:10])
+    if report.get("owner") and not meta.owner:
+        meta.owner = report["owner"]
+
+
+def cmd_new(args: argparse.Namespace) -> int:
+    """Guide the creation of a token at its provider, then verify and store it with its metadata."""
+    store.validate_name(args.name)
+    provider = providers.get(args.provider)
+    spec = provider.new
+    if not spec:
+        raise UsageError(f"provider {provider.name} has no guided creation; create the token and use agent-keys add")
+    if store.exists(args.name) and not args.force:
+        raise AgentKeysError(f"credential {args.name!r} exists; pass --force to replace it")
+    description = f"{args.name}: {args.purpose}" if args.purpose else args.name
+    if args.fine_grained:
+        url, revoke = spec.get("fine_grained_url"), spec.get("fine_grained_revoke_url")
+        if not url:
+            raise UsageError(f"provider {provider.name} has no fine-grained token page")
+        print(f"Create a fine-grained token named {description!r} at:\n  {url}")
+    else:
+        url = str(spec["url"]).format(
+            scopes=urllib.parse.quote(",".join(args.scopes or []), safe=",:"),
+            description=urllib.parse.quote(description),
+        )
+        revoke = spec.get("revoke_url")
+        print(f"Create the token here (scopes pre-selected: {', '.join(args.scopes or []) or 'none'}):\n  {url}")
+    if args.expires:
+        store.validate_date(args.expires)
+        print(f"Set its expiry to {args.expires} or earlier.")
+    print("Then paste the token below.", file=sys.stderr)
+    secret = _read_secret_input(args.name, None)
+    meta = store.Meta(name=args.name, provider=provider.name, purpose=args.purpose or "", source=url)
+    meta.owner, meta.notes, meta.revoke_url = args.owner or "", args.notes or "", revoke or ""
+    meta.scopes, meta.expires = list(args.scopes or []), args.expires or ""
+    values = providers.variables(provider, config.load().provider_vars)
+    result = providers.run_check(provider, store.normalize_secret(secret).decode(), values)
+    if result.ok is False:
+        raise AgentKeysError(
+            f"the token did not pass the provider check ({result.status or result.detail}); not stored"
+        )
+    _apply_report(meta, result.report)
+    store.put(meta, secret, config.load())
+    details = ", ".join(f"{k}: {v}" for k, v in result.report.items())
+    print(f"stored {meta.name}" + (f" ({details})" if details else ""))
+    return 0
+
+
+def _audit_findings(meta: store.Meta, used: dict[str, str], known: dict, unused_days: int) -> list[str]:
+    findings = []
+    if status := meta.expiry_status():
+        findings.append(status)
+    provider = known.get(meta.provider)
+    if provider is None:
+        findings.append(f"unknown provider {meta.provider}")
+    elif provider.kind == "service" and not meta.expires:
+        findings.append("no expiry recorded")
+    if not meta.purpose:
+        findings.append("no purpose recorded")
+    broad = set(provider.new.get("broad_scopes", [])) if provider else set()
+    if wide := sorted(broad & set(meta.scopes)):
+        findings.append(f"broad scopes: {', '.join(wide)}")
+    last = used.get(meta.name)
+    if not last:
+        findings.append("never used on this machine")
+    elif (dt.datetime.now(dt.UTC) - dt.datetime.fromisoformat(last)).days > unused_days:
+        findings.append(f"not used for over {unused_days} days")
+    return findings
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    used = store.last_used()
+    known = providers.load_all()
+    cfg = config.load()
+    ident = identity.load() if args.check else None
+    flagged = 0
+    for meta in store.all_meta():
+        findings = _audit_findings(meta, used, known, args.unused_days)
+        if args.check and meta.provider in known:
+            values = providers.variables(known[meta.provider], cfg.provider_vars)
+            result = providers.run_check(known[meta.provider], store.read_secret(meta.name, ident), values)
+            if result.ok is False:
+                findings.insert(0, f"check FAILED ({result.status or result.detail})")
+        if findings:
+            flagged += 1
+            print(f"{meta.name}: " + "; ".join(findings))
+            if meta.revoke_url:
+                print(f"  revoke or rotate at {meta.revoke_url}")
+    if not flagged:
+        print("nothing to report")
+    return 1 if flagged else 0
 
 
 def cmd_reveal(args: argparse.Namespace) -> int:
@@ -636,6 +734,23 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--all", action="store_true")
     p.add_argument("--update", action="store_true", help="record reported scopes and expiry in the metadata")
     p.set_defaults(func=cmd_check)
+
+    p = sub.add_parser("new", help="create a token at its provider (guided), then verify and store it")
+    p.add_argument("provider")
+    p.add_argument("name")
+    p.add_argument("--scope", action="append", dest="scopes", help="scope to pre-select (repeatable)")
+    p.add_argument("--purpose", help="what it is for; also used as the token's description")
+    p.add_argument("--expires", help="intended expiry date, YYYY-MM-DD")
+    p.add_argument("--owner")
+    p.add_argument("--notes")
+    p.add_argument("--fine-grained", action="store_true", help="create a fine-grained token instead")
+    p.add_argument("--force", action="store_true", help="replace an existing credential")
+    p.set_defaults(func=cmd_new)
+
+    p = sub.add_parser("audit", help="find expired, expiring, unused, over-broad or undocumented credentials")
+    p.add_argument("--check", action="store_true", help="also ask each provider whether the credential works")
+    p.add_argument("--unused-days", type=int, default=90)
+    p.set_defaults(func=cmd_audit)
 
     p = sub.add_parser("reveal", help="print a secret (for manual setup; never into an agent transcript)")
     p.add_argument("name")

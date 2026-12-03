@@ -45,7 +45,7 @@ runas --dry-run alice-gateway claude -p hi        # see what would be injected, 
 To use credentials on other machines, see [`docs/nodes.md`](docs/nodes.md). To give each tool a default
 credential (so a plain `codex` uses Alice's key while `claude` keeps its own login), see
 [`docs/defaults.md`](docs/defaults.md). For machines that cannot reach a provider themselves, see
-[`docs/tunnel.md`](docs/tunnel.md).
+[`docs/tunnel.md`](docs/tunnel.md). For GitHub and other service tokens, see [`docs/tokens.md`](docs/tokens.md).
 
 A corporate gateway needs a provider file first; copy
 [`examples/providers/apim-gateway.toml`](examples/providers/apim-gateway.toml) to
@@ -77,6 +77,8 @@ A corporate gateway needs a provider file first; copy
 | `agent-keys list` / `show` | Show metadata only: provider, owner, purpose, scopes, expiry, last use. |
 | `agent-keys check` | Ask the provider whether the credential still works. |
 | `agent-keys reveal` | Print a secret, for the rare manual setup that needs it. Asks for confirmation. |
+| `agent-keys new <provider> <name>` | Create a token at its provider (guided), verify it, and store it with its scopes and expiry. |
+| `agent-keys audit` | Find expired, expiring, unused, over-broad or undocumented credentials. |
 | `agent-keys edit` / `rm` | Change metadata, or delete a credential (deleting does not revoke it). |
 | `agent-keys providers` / `doctor` / `status` | Inspect providers, the installation, and the identity. |
 | `agent-keys unlock` / `lock` | Unlock a passphrase-protected identity for a limited time, or forget it now. |
@@ -134,16 +136,10 @@ No root access and no Python packages are required, so the same checkout works o
 
 ## Status
 
-Early development. Planned in this order:
-
-1. Core: encrypted store, metadata, `runas`, providers for Cursor and custom gateways, adapters for Codex,
-   Claude Code and Cursor CLI.
-2. Nodes: per-machine identities, granting a machine a subset of credentials, passphrase unlock with a time limit.
-3. Defaults and shims: `codex` silently uses its default credential, `claude` keeps its own login, and so on.
-4. Remote runs: `runas --on <host>` pushes a credential to a machine that stores nothing.
-5. Broker: machines that can reach your main machine fetch credentials on demand, with an audit log.
-6. Tunnel: route a tool's traffic to its gateway through another machine.
-7. GitHub tokens: guided creation, scope and expiry checks, audits.
+Early development (0.1). Implemented: the encrypted store and metadata, `runas` with adapters for Codex, Claude
+Code, Cursor CLI, gh and git, providers for Cursor, GitHub and custom gateways, enrolled nodes with passphrase
+unlock, defaults and shims, remote runs (`--on`), the broker, the proxy (`--via`, `--proxy`), guided token
+creation and audits. Interfaces may still change before 1.0.
 
 ## License
 
