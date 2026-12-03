@@ -91,8 +91,17 @@ def validate_var_value(provider: str, name: str, value: str) -> str:
 
 def parse(path: Path) -> Provider:
     try:
-        raw = tomllib.loads(path.read_text())
-    except (OSError, tomllib.TOMLDecodeError) as exc:
+        text = path.read_text()
+    except OSError as exc:
+        raise AgentKeysError(f"{path}: {exc.strerror}") from None
+    return parse_text(text, path)
+
+
+def parse_text(text: str, path: Path) -> Provider:
+    """Parse provider TOML; `path` names its origin (a file, or where a broker said it came from)."""
+    try:
+        raw = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
         raise AgentKeysError(f"{path}: {exc}") from None
     name = raw.get("name", path.stem)
     where = f"{path}"
