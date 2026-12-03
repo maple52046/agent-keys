@@ -68,6 +68,7 @@ A corporate gateway needs a provider file first; copy
 | Command | Purpose |
 | --- | --- |
 | `runas <credential> <command> [args...]` | Run a command with a credential applied. |
+| `runas --on <host> [--tmux <name>] ...` | Run it on another machine over ssh; that machine stores nothing. |
 | `agent-keys init` | Create the identity and the store. |
 | `agent-keys add` / `import` | Store a credential (secret read from a prompt, stdin, or a file). |
 | `agent-keys list` / `show` | Show metadata only: provider, owner, purpose, scopes, expiry, last use. |

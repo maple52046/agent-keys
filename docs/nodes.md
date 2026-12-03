@@ -1,6 +1,8 @@
 # Using credentials on other machines
 
-Your main machine (the hub) holds every credential. Other machines get only what you grant them.
+Your main machine (the hub) holds every credential. Other machines get only what you grant them, in one of two
+ways: an enrolled node keeps encrypted copies and decrypts them itself, while a push target stores nothing and
+receives a credential for the duration of one command.
 
 ## Enrolled nodes
 
@@ -34,6 +36,35 @@ agent-keys node sync lab-1           # deletes the node's copy
 
 The node may still hold an old copy if it was offline or compromised. Rotate the key at its provider when that
 matters.
+
+## Push: machines that store nothing
+
+For borrowed, idle or short-lived machines, skip enrollment and push the credential for one command:
+
+```sh
+runas --on lab-3 alice-gateway codex exec "run the benchmarks"
+runas --on lab-3 --tmux review alice-gateway claude      # detached; attach with ssh -t lab-3 tmux attach -t review
+```
+
+The machine needs only the tool and ssh access; agent-keys is not installed there. runas decrypts locally, stages
+the environment and private files in a fresh directory under `/dev/shm/agent-keys-run-<uid>` (refusing anything
+that is not tmpfs), and the command deletes the environment file as soon as it has read it and the directory when
+it exits. `/dev/shm` is used rather than `XDG_RUNTIME_DIR` because the latter is removed when your last login
+session ends, which would pull files from under a command still running in tmux. A failed start removes what was
+staged.
+
+The secret exists on the remote machine only in the command's memory and environment, and in its private files
+while it runs. Root on that machine can read them during that time.
+
+If the machine reaches the provider differently from your hub, register it and set its variables; runas --on uses
+them instead of your own:
+
+```sh
+agent-keys node add lab-3 --trust push --ssh lab-3
+agent-keys var set --node lab-3 my-gateway gateway https://gateway.example.com:59527
+```
+
+`AGENT_KEYS_ALLOW` (or `--allow`) is forwarded, so a delegated agent on the remote machine stays limited.
 
 ## Passphrase identities and unlocking
 

@@ -17,14 +17,18 @@ class Node:
     ssh: str = ""
     trust: str = "enrolled"
     credentials: list[str] = field(default_factory=list)
+    provider_vars: dict[str, dict[str, str]] = field(default_factory=dict)
 
     def to_toml(self) -> dict:
-        return {
+        doc: dict = {
             "recipient": self.recipient,
             "ssh": self.ssh,
             "trust": self.trust,
             "credentials": sorted(set(self.credentials)),
         }
+        if any(self.provider_vars.values()):
+            doc["provider_vars"] = {k: dict(sorted(v.items())) for k, v in sorted(self.provider_vars.items()) if v}
+        return doc
 
 
 @dataclass
@@ -72,6 +76,9 @@ def load() -> Config:
             ssh=item.get("ssh", ""),
             trust=trust,
             credentials=list(item.get("credentials", [])),
+            provider_vars={
+                p: {k: str(v) for k, v in values.items()} for p, values in item.get("provider_vars", {}).items()
+            },
         )
     return Config(
         defaults={k: str(v) for k, v in raw.get("defaults", {}).items()},
@@ -83,6 +90,13 @@ def load() -> Config:
             name: {k: str(v) for k, v in values.items()} for name, values in raw.get("provider_vars", {}).items()
         },
     )
+
+
+def find_node(cfg: Config, host: str) -> Node | None:
+    """The node registered under `host`, either by name or by ssh alias."""
+    if host in cfg.nodes:
+        return cfg.nodes[host]
+    return next((n for n in cfg.nodes.values() if n.ssh == host), None)
 
 
 def save(cfg: Config) -> None:
