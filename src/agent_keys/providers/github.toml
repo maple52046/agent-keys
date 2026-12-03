@@ -1,0 +1,38 @@
+name = "github"
+kind = "service"
+description = "GitHub personal access token (classic or fine-grained) for gh, git over HTTPS, and scripts."
+
+[check]
+url = "https://api.github.com/user"
+headers = { "Authorization" = "Bearer {secret}", "Accept" = "application/vnd.github+json", "User-Agent" = "agent-keys" }
+expect_status = [200]
+
+[check.report_headers]
+scopes = "X-OAuth-Scopes"
+expires = "github-authentication-token-expiration"
+
+[check.report_json]
+owner = "login"
+
+# Guided creation: `agent-keys new github <name> --scope repo --scope read:org`. Classic tokens accept
+# pre-selected scopes in the URL; fine-grained tokens are configured on the page.
+[new]
+url = "https://github.com/settings/tokens/new?scopes={scopes}&description={description}"
+revoke_url = "https://github.com/settings/tokens"
+fine_grained_url = "https://github.com/settings/personal-access-tokens/new"
+fine_grained_revoke_url = "https://github.com/settings/personal-access-tokens"
+broad_scopes = ["repo", "admin:org", "admin:repo_hook", "admin:org_hook", "admin:enterprise", "delete_repo", "workflow", "write:packages", "delete:packages", "admin:public_key", "admin:gpg_key"]
+
+[env]
+GH_TOKEN = "{secret}"
+GITHUB_TOKEN = "{secret}"
+
+[tools.gh]
+
+# git over HTTPS: a credential helper that reads the token from GH_TOKEN, so it never appears in argv.
+# ssh remotes are unaffected.
+[tools.git]
+args = [
+  "-c", "credential.helper=",
+  "-c", 'credential.helper=!f() { test "$1" = get || exit 0; echo username=x-access-token; echo "password=$GH_TOKEN"; }; f',
+]

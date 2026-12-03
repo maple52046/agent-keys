@@ -7,6 +7,7 @@ headers only, never command-line arguments or URLs), "{file:<name>}" (command-li
 in config.toml, for example when a machine reaches the gateway through a tunnel on another port.
 """
 
+import json
 import re
 import ssl
 import tomllib
@@ -50,6 +51,7 @@ class Provider:
     tools: dict[str, ToolSpec] = field(default_factory=dict)
     check: dict = field(default_factory=dict)
     vars: dict[str, str] = field(default_factory=dict)
+    new: dict = field(default_factory=dict)
 
     @property
     def builtin(self) -> bool:
@@ -138,6 +140,10 @@ def parse_text(text: str, path: Path) -> Provider:
     referenced = {ref for text in _all_strings(templates) for ref in VAR_REF.findall(text)}
     if missing := sorted(referenced - set(declared)):
         raise AgentKeysError(f"{where}: undefined variables {', '.join(missing)}; declare them in [vars]")
+    new = raw.get("new", {})
+    for key in ("url", "revoke_url", "fine_grained_url", "fine_grained_revoke_url"):
+        if new.get(key) and not str(new[key]).startswith("https://"):
+            raise AgentKeysError(f"{where}: new.{key} must be an https URL")
     return Provider(
         name=name,
         kind=kind,
@@ -147,6 +153,7 @@ def parse_text(text: str, path: Path) -> Provider:
         tools=tools,
         check=check,
         vars=declared,
+        new=new,
     )
 
 
@@ -202,9 +209,12 @@ def run_check(
     expect = [expect] if isinstance(expect, int) else list(expect)
     request = urllib.request.Request(url, method=spec.get("method", "GET"), headers=headers)  # noqa: S310
     opener = urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    body = b""
     try:
         with opener.open(request, timeout=timeout) as response:
             status, response_headers = response.status, response.headers
+            if spec.get("report_json"):
+                body = response.read(1_000_000)
     except urllib.error.HTTPError as exc:
         status, response_headers = exc.code, exc.headers
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
@@ -214,4 +224,12 @@ def run_check(
     for label, header in spec.get("report_headers", {}).items():
         if value := response_headers.get(header):
             report[label] = value
+    if body:
+        try:
+            document = json.loads(body)
+        except ValueError:
+            document = {}
+        for label, key in spec.get("report_json", {}).items():
+            if isinstance(document, dict) and isinstance(document.get(key), str | int):
+                report[label] = str(document[key])
     return CheckResult(status in expect, status, report)
