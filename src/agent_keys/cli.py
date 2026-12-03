@@ -9,7 +9,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from . import __version__, broker, config, defaults, identity, nodes, paths, providers, store, tools
+from . import __version__, broker, config, defaults, identity, nodes, paths, providers, proxy, store, tools
 from .errors import AgentKeysError, UsageError
 from .fsutil import memory_fs_type
 
@@ -511,6 +511,10 @@ def cmd_broker_log(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_proxy_serve(args: argparse.Namespace) -> int:
+    return proxy.serve(args.port, args.allow or proxy.DEFAULT_ALLOW)
+
+
 def cmd_unlock(args: argparse.Namespace) -> int:
     expiry = identity.unlock(identity.parse_duration(args.ttl))
     until = dt.datetime.fromtimestamp(expiry).astimezone().strftime("%Y-%m-%d %H:%M %Z")
@@ -714,6 +718,15 @@ def build_parser() -> argparse.ArgumentParser:
     q = bsub.add_parser("log", help="on the hub: show recent broker requests")
     q.add_argument("-n", "--lines", type=int, default=20)
     q.set_defaults(func=cmd_broker_log)
+
+    p = sub.add_parser("proxy", help="a loopback CONNECT proxy that other machines reach through ssh (runas --via)")
+    psub = p.add_subparsers(dest="proxy_command", metavar="<action>", required=True)
+    q = psub.add_parser("serve", help="run the proxy in the foreground")
+    q.add_argument("--port", type=int, default=proxy.DEFAULT_PORT, help=f"default {proxy.DEFAULT_PORT}")
+    q.add_argument(
+        "--allow", action="append", help="host[:port] pattern to allow (repeatable, wildcards; default: any host:443)"
+    )
+    q.set_defaults(func=cmd_proxy_serve)
 
     p = sub.add_parser("unlock", help="unlock a passphrase-protected identity for a limited time")
     p.add_argument("--ttl", default="8h", help="how long to stay unlocked, such as 30m, 8h or 1d (default 8h)")

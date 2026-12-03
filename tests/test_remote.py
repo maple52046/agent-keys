@@ -16,7 +16,7 @@ import os, sys
 args = sys.argv[1:]
 while args and args[0].startswith("-"):
     option = args.pop(0)
-    if option == "-o":
+    if option in ("-o", "-R", "-L", "-i", "-p"):
         args.pop(0)
 host, command = args[0], " ".join(args[1:])
 with open(os.environ["FAKE_SSH_LOG"], "a") as log:

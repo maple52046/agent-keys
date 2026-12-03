@@ -26,7 +26,7 @@ PROBE = textwrap.dedent(
     #!/usr/bin/env python3
     import json, os, sys
     out = {"argv": sys.argv, "env": {k: v for k, v in os.environ.items()
-           if k.startswith(("AGENT_KEYS", "CURSOR", "ANTHROPIC", "GATEWAY", "PROBE"))}}
+           if k.startswith(("AGENT_KEYS", "CURSOR", "ANTHROPIC", "GATEWAY", "PROBE", "HTTPS_PROXY", "NO_PROXY"))}}
     if "--settings" in sys.argv:
         path = sys.argv[sys.argv.index("--settings") + 1]
         out["settings_path"] = path
@@ -71,10 +71,21 @@ class IsolatedTestCase(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         for var in list(os.environ):
-            if var.startswith(("CURSOR_", "ANTHROPIC_", "GATEWAY_", "PROBE_")) or var in (
-                "AGENT_KEYS_ALLOW",
-                "AGENT_KEYS_IDENTITY_FILE",
-                "AGENT_KEYS_ACTIVE",
+            if (
+                var.startswith(("CURSOR_", "ANTHROPIC_", "GATEWAY_", "PROBE_"))
+                or var.lower()
+                in (
+                    "https_proxy",
+                    "http_proxy",
+                    "all_proxy",
+                    "no_proxy",
+                )
+                or var
+                in (
+                    "AGENT_KEYS_ALLOW",
+                    "AGENT_KEYS_IDENTITY_FILE",
+                    "AGENT_KEYS_ACTIVE",
+                )
             ):
                 os.environ.pop(var)
         self.addCleanup(shutil.rmtree, self.tmp, True)

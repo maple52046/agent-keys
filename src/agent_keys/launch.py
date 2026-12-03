@@ -105,13 +105,18 @@ def write_files(plan: LaunchPlan) -> None:
         write_private(Path(plan.file_paths[name]), data)
 
 
-def supervise(executable: str, argv: list[str], env: dict[str, str], cleanup: Path) -> int:
-    """Run the command as a child so its private files can be removed when it exits."""
+def supervise(executable: str, argv: list[str], env: dict[str, str], cleanups: list[Callable[[], None]]) -> int:
+    """Run the command as a child so its private files (and tunnel) can be removed when it exits."""
+
+    def clean() -> None:
+        for action in cleanups:
+            action()
+
     previous = {}
     try:
         proc = subprocess.Popen(argv, executable=executable, env=env)
     except OSError as exc:
-        shutil.rmtree(cleanup, ignore_errors=True)
+        clean()
         raise AgentKeysError(f"{argv[0]}: {exc.strerror}") from None
 
     def forward(signum, _frame):
@@ -127,5 +132,9 @@ def supervise(executable: str, argv: list[str], env: dict[str, str], cleanup: Pa
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
-        shutil.rmtree(cleanup, ignore_errors=True)
+        clean()
     return code if code >= 0 else 128 - code
+
+
+def remove_tree(path: Path) -> Callable[[], None]:
+    return lambda: shutil.rmtree(path, ignore_errors=True)
