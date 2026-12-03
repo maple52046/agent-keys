@@ -1,0 +1,83 @@
+"""User configuration: ~/.config/agent-keys/config.toml. It holds names and public keys only, never secrets."""
+
+import tomllib
+from dataclasses import dataclass, field
+
+from . import paths, tomlw
+from .errors import AgentKeysError
+from .fsutil import write_private
+
+TRUST_LEVELS = ("enrolled", "push")
+
+
+@dataclass
+class Node:
+    name: str
+    recipient: str = ""
+    ssh: str = ""
+    trust: str = "enrolled"
+    credentials: list[str] = field(default_factory=list)
+
+    def to_toml(self) -> dict:
+        return {
+            "recipient": self.recipient,
+            "ssh": self.ssh,
+            "trust": self.trust,
+            "credentials": sorted(set(self.credentials)),
+        }
+
+
+@dataclass
+class Config:
+    defaults: dict[str, str] = field(default_factory=dict)
+    tools: dict[str, list[str]] = field(default_factory=dict)
+    nodes: dict[str, Node] = field(default_factory=dict)
+    broker: dict[str, str] = field(default_factory=dict)
+    shim_dir: str = ""
+
+    def to_toml(self) -> dict:
+        doc: dict = {}
+        if self.shim_dir:
+            doc["shim_dir"] = self.shim_dir
+        if self.defaults:
+            doc["defaults"] = dict(sorted(self.defaults.items()))
+        if self.tools:
+            doc["tools"] = {k: list(v) for k, v in sorted(self.tools.items())}
+        if self.broker:
+            doc["broker"] = dict(self.broker)
+        if self.nodes:
+            doc["nodes"] = {name: node.to_toml() for name, node in sorted(self.nodes.items())}
+        return doc
+
+
+def load() -> Config:
+    path = paths.config_file()
+    if not path.exists():
+        return Config()
+    try:
+        raw = tomllib.loads(path.read_text())
+    except tomllib.TOMLDecodeError as exc:
+        raise AgentKeysError(f"{path}: {exc}") from None
+    nodes = {}
+    for name, item in raw.get("nodes", {}).items():
+        trust = item.get("trust", "enrolled")
+        if trust not in TRUST_LEVELS:
+            raise AgentKeysError(f"{path}: node {name}: trust must be one of {', '.join(TRUST_LEVELS)}")
+        nodes[name] = Node(
+            name=name,
+            recipient=item.get("recipient", ""),
+            ssh=item.get("ssh", ""),
+            trust=trust,
+            credentials=list(item.get("credentials", [])),
+        )
+    return Config(
+        defaults={k: str(v) for k, v in raw.get("defaults", {}).items()},
+        tools={k: [str(x) for x in v] for k, v in raw.get("tools", {}).items()},
+        nodes=nodes,
+        broker={k: str(v) for k, v in raw.get("broker", {}).items()},
+        shim_dir=str(raw.get("shim_dir", "")),
+    )
+
+
+def save(cfg: Config) -> None:
+    write_private(paths.config_file(), tomlw.dumps(cfg.to_toml()).encode())

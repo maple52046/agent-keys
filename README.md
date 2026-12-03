@@ -29,13 +29,30 @@ secret encrypted, and lets you, or an agent you delegate to, pick any combinatio
 
 A brief for a delegated agent says "use `alice-gateway`", never a file path or a key.
 
+## Quick start
+
+```sh
+agent-keys init                                   # creates ~/.config/agent-keys/identity.txt
+agent-keys add bob-cursor --provider cursor \
+  --owner bob --purpose "code review quota"      # prompts for the key without echoing it
+agent-keys import ~/old/alice.key --name alice-gateway --provider my-gateway --delete
+agent-keys list                                   # metadata only, never secrets
+agent-keys check alice-gateway                    # does the key still work?
+runas bob-cursor agent -p "summarise the open TODOs"
+runas --dry-run alice-gateway claude -p hi        # see what would be injected, secrets masked
+```
+
+A corporate gateway needs a provider file first; copy
+[`examples/providers/apim-gateway.toml`](examples/providers/apim-gateway.toml) to
+`~/.config/agent-keys/providers.d/` and adjust it. [`docs/providers.md`](docs/providers.md) describes the format.
+
 ## Concepts
 
 - **Credential**: a named secret plus plain-text metadata. Stored as `creds/<name>.age` (encrypted) and
   `creds/<name>.toml` (metadata sidecar, no secrets).
 - **Provider**: what a credential is for and how tools consume it, defined as a TOML data file. Built-in
-  providers live in `src/agent_keys/providers/`; your own (for example a corporate LLM gateway) go in
-  `~/.config/agent-keys/providers.d/`. Templates live in `examples/providers/`.
+  providers live in [`src/agent_keys/providers/`](src/agent_keys/providers/); your own (for example a corporate
+  LLM gateway) go in `~/.config/agent-keys/providers.d/`.
 - **Tool adapter**: the part of a provider that maps a credential onto one tool: environment variables, extra
   command-line flags that carry no secret, and private files.
 - **Identity**: the age key that decrypts the store. Either `identity.txt` (unattended use) or `identity.age`,
@@ -52,8 +69,25 @@ A brief for a delegated agent says "use `alice-gateway`", never a file path or a
 | `agent-keys list` / `show` | Show metadata only: provider, owner, purpose, scopes, expiry, last use. |
 | `agent-keys check` | Ask the provider whether the credential still works. |
 | `agent-keys reveal` | Print a secret, for the rare manual setup that needs it. Asks for confirmation. |
+| `agent-keys edit` / `rm` | Change metadata, or delete a credential (deleting does not revoke it). |
+| `agent-keys providers` / `doctor` / `status` | Inspect providers, the installation, and the identity. |
 
 Run any command with `--help` for details.
+
+### How runas applies a credential
+
+- The first argument is the credential when a credential of that name exists; `--cred NAME` is explicit.
+- The command's name selects the tool adapter: `codex`, `claude`, `agent` / `cursor-agent`, `gh`, `git`.
+  When the command is a known tool and the credential's provider has no adapter for it, runas refuses instead
+  of silently letting the tool fall back to its own login. Other commands get the provider's generic
+  environment, or the variable you name with `--env`.
+- Codex receives `-c` overrides that point it at the provider and read the key from an environment variable;
+  your `~/.codex/config.toml` (model, trust settings) still applies.
+- Claude Code lets `~/.claude/settings.json` override the process environment, so it receives a private
+  settings file with `--settings`, on tmpfs with mode `0600`; runas stays alive and removes the file when
+  Claude exits.
+- `AGENT_KEYS_ALLOW=a,b` limits which credentials a process tree can decrypt; `runas --allow` narrows it for
+  the command it starts and can never widen it.
 
 ## Security model
 

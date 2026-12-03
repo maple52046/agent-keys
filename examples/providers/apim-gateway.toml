@@ -1,0 +1,43 @@
+# A corporate LLM gateway behind Azure API Management, which authenticates every request with a
+# subscription key header instead of a bearer token. One key works for OpenAI-style and Anthropic-style routes.
+#
+# Copy this file to ~/.config/agent-keys/providers.d/<name>.toml, set `name`, and replace the example URLs with
+# your gateway's. Check the routes with: agent-keys check <credential>
+name = "my-gateway"
+kind = "llm"
+description = "Corporate LLM gateway (Azure API Management subscription key)."
+
+[check]
+url = "https://llm-gateway.example.com/openai/v1/models"
+headers = { "Ocp-Apim-Subscription-Key" = "{secret}" }
+expect_status = [200]
+
+# For scripts that call the gateway themselves.
+[env]
+GATEWAY_SUBSCRIPTION_KEY = "{secret}"
+
+# Codex reads the header value from the variable named in env_http_headers, so the key stays out of argv.
+# The -c overrides apply on top of ~/.codex/config.toml, which keeps your model and other settings.
+[tools.codex]
+env = { AGENT_KEYS_GATEWAY_KEY = "{secret}" }
+args = [
+  "-c", 'model_provider="agentkeys"',
+  "-c", 'model_providers.agentkeys.name="my-gateway"',
+  "-c", 'model_providers.agentkeys.base_url="https://llm-gateway.example.com/openai/v1"',
+  "-c", 'model_providers.agentkeys.wire_api="responses"',
+  "-c", 'model_providers.agentkeys.env_http_headers={"Ocp-Apim-Subscription-Key"="AGENT_KEYS_GATEWAY_KEY"}',
+  "-c", 'model_providers.agentkeys.requires_openai_auth=false',
+]
+
+# Claude Code lets the env block of ~/.claude/settings.json override the process environment, so these values
+# travel in a private settings file passed with --settings, which takes precedence over user settings.
+[tools.claude]
+args = ["--settings", "{file:settings}"]
+
+[tools.claude.files.settings]
+format = "json"
+
+[tools.claude.files.settings.content.env]
+ANTHROPIC_BASE_URL = "https://llm-gateway.example.com/anthropic"
+ANTHROPIC_API_KEY = "unused"
+ANTHROPIC_CUSTOM_HEADERS = "Ocp-Apim-Subscription-Key: {secret}"
