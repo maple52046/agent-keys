@@ -7,7 +7,22 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import __version__, broker, config, defaults, fsutil, launch, paths, policy, providers, remote, store, tools
+from . import (
+    __version__,
+    broker,
+    config,
+    defaults,
+    fsutil,
+    launch,
+    paths,
+    policy,
+    providers,
+    proxy,
+    remote,
+    store,
+    tools,
+    tunnel,
+)
 from .errors import AgentKeysError, UsageError
 
 USAGE = """\
@@ -29,6 +44,9 @@ options:
   --clean-env       pass only a minimal environment plus the credential
   --on HOST         run the command on HOST over ssh; HOST stores nothing and needs no agent-keys
   --tmux NAME       with --on: start the command in a detached tmux session NAME on HOST
+  --via HOST[:PORT] reach the provider through the agent-keys proxy on HOST (ssh -L; the command's traffic only)
+  --proxy[=PORT]    with --on: give the remote command this machine's agent-keys proxy (ssh -R), for machines
+                    that cannot reach the provider themselves
   --dry-run         show what would run, with secrets masked, and exit
   -h, --help        show this help
   --version         show the version
@@ -38,9 +56,10 @@ examples:
   runas bob-cursor agent -p "review this diff"
   runas --env API_KEY ci-token ./deploy.sh
   runas --on lab-3 --tmux review alice-gateway claude
+  runas --via hub alice-gateway codex exec "..."
 """
 
-VALUE_OPTIONS = {"--cred", "--tool", "--env", "--allow", "--on", "--tmux"}
+VALUE_OPTIONS = {"--cred", "--tool", "--env", "--allow", "--on", "--tmux", "--via"}
 
 
 @dataclass
@@ -55,6 +74,8 @@ class Options:
     shim: bool = False
     on: str | None = None
     tmux: str | None = None
+    via: str | None = None
+    proxy_port: int | None = None
     command: list[str] = field(default_factory=list)
 
 
@@ -93,6 +114,12 @@ def parse(argv: list[str]) -> Options:
                 opts.on = value
             elif name == "--tmux":
                 opts.tmux = value
+            elif name == "--via":
+                opts.via = value
+        elif name == "--proxy":
+            if has_value and not value.isdigit():
+                raise UsageError("--proxy takes a port number, such as --proxy=47821")
+            opts.proxy_port = int(value) if has_value else proxy.DEFAULT_PORT
         elif name == "--none":
             opts.none = True
         elif name == "--clean-env":
@@ -115,6 +142,12 @@ def parse(argv: list[str]) -> Options:
         raise UsageError("--tmux needs --on HOST")
     if opts.on and (opts.none or opts.shim or opts.clean_env):
         raise UsageError("--on cannot be combined with --none, --shim or --clean-env")
+    if opts.proxy_port is not None and not opts.on:
+        raise UsageError("--proxy needs --on HOST; on this machine use --via HOST instead")
+    if opts.proxy_port is not None and opts.tmux:
+        raise UsageError("--proxy cannot be combined with --tmux: the tunnel ends when ssh returns")
+    if opts.via and opts.on:
+        raise UsageError("--via applies to commands run here; with --on use --proxy")
     return opts
 
 
@@ -144,7 +177,10 @@ def run_remote(opts: Options, cfg: config.Config, tool: str | None, name: str, s
     host = opts.on or ""
     provider, _, secret = obtain(name, cfg)
     node = config.find_node(cfg, host)
-    values = providers.variables(provider, node.provider_vars if node else {})
+    if opts.proxy_port is not None:
+        values = providers.variables(provider, cfg.provider_vars)
+    else:
+        values = providers.variables(provider, node.provider_vars if node else {})
     plan = launch.build(provider, tool, secret, opts.env_vars, remote.remote_file_path, values)
     env = dict(plan.env)
     env["AGENT_KEYS_ACTIVE"] = name
@@ -152,6 +188,10 @@ def run_remote(opts: Options, cfg: config.Config, tool: str | None, name: str, s
     if opts.allow is not None or current is not None:
         env[policy.VAR] = policy.narrow(opts.allow if opts.allow is not None else sorted(current or []))
     argv = [opts.command[0], *plan.args, *opts.command[1:]]
+    reverse = None
+    if opts.proxy_port is not None:
+        reverse = (tunnel.random_remote_port(), opts.proxy_port)
+        env.update(tunnel.proxy_env(reverse[0]))
     if opts.dry_run:
         print(f"credential: {name} ({source}; provider {provider.name}, tool {tool or 'generic'})")
         if not node:
@@ -161,9 +201,21 @@ def run_remote(opts: Options, cfg: config.Config, tool: str | None, name: str, s
             print(f"env:        {key}={shown}")
         for line in remote.describe(host, argv, opts.tmux):
             print(line)
+        if reverse:
+            print(f"proxy:      ssh -R {reverse[0]} on {host} -> this machine's proxy on 127.0.0.1:{reverse[1]}")
         return 0
+    if reverse and not tunnel.listening(reverse[1]):
+        raise AgentKeysError(f"no agent-keys proxy on 127.0.0.1:{reverse[1]}; start one with: agent-keys proxy serve")
     store.record_use(name, f"{tool or os.path.basename(opts.command[0])} on {host}")
-    return remote.run(host, env, plan, argv, opts.tmux)
+    return remote.run(host, env, plan, argv, opts.tmux, reverse)
+
+
+def start_via(opts: Options, env: dict[str, str], cleanups: list) -> None:
+    """Open the --via port forward, point the command's proxy variables at it, and register its clean-up."""
+    host, port = tunnel.parse_target(opts.via or "")
+    local_port, ssh_proc = tunnel.open_forward(host, port)
+    env.update(tunnel.proxy_env(local_port))
+    cleanups.append(lambda: tunnel.close(ssh_proc))
 
 
 def run(opts: Options) -> int:
@@ -193,7 +245,13 @@ def run(opts: Options) -> int:
         if opts.dry_run:
             reason = "--none" if opts.none else f"default for {tool}: {source}"
             print(f"executable: {executable}\nargv:       {' '.join(opts.command)}\ncredential: none ({reason})")
+            if opts.via:
+                print(f"proxy:      via {opts.via} (ssh -L to a free local port)")
             return 0
+        if opts.via:
+            env, cleanups = dict(os.environ), []
+            start_via(opts, env, cleanups)
+            return launch.supervise(executable, opts.command, env, cleanups)
         os.execv(executable, opts.command)
 
     provider, overrides, secret = obtain(name, cfg)
@@ -207,7 +265,7 @@ def run(opts: Options) -> int:
             run_dir = Path(tempfile.mkdtemp(prefix=f"{name}-", dir=parent))
         return str(run_dir / file_name)
 
-    values = providers.variables(provider, overrides)
+    values = providers.variables(provider, {} if opts.via else overrides)
     plan = launch.build(provider, tool, secret, opts.env_vars, file_path, values)
     env = launch.base_env(opts.clean_env)
     env.update(plan.env)
@@ -220,14 +278,26 @@ def run(opts: Options) -> int:
         print(f"credential: {name} ({source}; provider {provider.name}, tool {tool or 'generic'})")
         for line in launch.describe(plan, argv, executable):
             print(line)
+        if opts.via:
+            print(f"proxy:      via {opts.via} (ssh -L to a free local port)")
         if run_dir is not None:
             os.rmdir(run_dir)
         return 0
 
     store.record_use(name, tool or os.path.basename(command))
+    cleanups = []
     if run_dir is not None:
+        cleanups.append(launch.remove_tree(run_dir))
         launch.write_files(plan)
-        return launch.supervise(executable, argv, env, run_dir)
+    if opts.via:
+        try:
+            start_via(opts, env, cleanups)
+        except AgentKeysError:
+            for action in cleanups:
+                action()
+            raise
+    if cleanups:
+        return launch.supervise(executable, argv, env, cleanups)
     os.execve(executable, argv, env)
     return 0  # not reached
 

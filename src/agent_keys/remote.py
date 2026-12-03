@@ -84,7 +84,15 @@ tar -C "$d" -xf -
 """
 
 
-def run(host: str, env: dict[str, str], plan: LaunchPlan, argv: list[str], tmux: str | None = None) -> int:
+def run(
+    host: str,
+    env: dict[str, str],
+    plan: LaunchPlan,
+    argv: list[str],
+    tmux: str | None = None,
+    reverse: tuple[int, int] | None = None,
+) -> int:
+    """Stage and run; `reverse` = (remote port, local port) forwards a remote port back to a local proxy."""
     token = secrets.token_hex(8)
     script = _run_script(token, argv, keep_files=bool(plan.files))
     stage = subprocess.run(
@@ -105,7 +113,10 @@ def run(host: str, env: dict[str, str], plan: LaunchPlan, argv: list[str], tmux:
             _discard(host, token)
         return proc.returncode
     tty = "-t" if sys.stdin.isatty() and sys.stdout.isatty() else "-T"
-    proc = subprocess.run(["ssh", "-o", "BatchMode=yes", tty, host, f"sh {BASE}/{token}/run.sh"], check=False)
+    forward = []
+    if reverse:
+        forward = ["-o", "ExitOnForwardFailure=yes", "-R", f"127.0.0.1:{reverse[0]}:127.0.0.1:{reverse[1]}"]
+    proc = subprocess.run(["ssh", "-o", "BatchMode=yes", tty, *forward, host, f"sh {BASE}/{token}/run.sh"], check=False)
     if proc.returncode == 255:
         _discard(host, token)
     return proc.returncode
