@@ -44,7 +44,8 @@ runas --dry-run alice-gateway claude -p hi        # see what would be injected, 
 
 To use credentials on other machines, see [`docs/nodes.md`](docs/nodes.md). To give each tool a default
 credential (so a plain `codex` uses Alice's key while `claude` keeps its own login), see
-[`docs/defaults.md`](docs/defaults.md).
+[`docs/defaults.md`](docs/defaults.md). For machines that cannot reach a provider themselves, see
+[`docs/tunnel.md`](docs/tunnel.md).
 
 A corporate gateway needs a provider file first; copy
 [`examples/providers/apim-gateway.toml`](examples/providers/apim-gateway.toml) to
@@ -69,6 +70,8 @@ A corporate gateway needs a provider file first; copy
 | --- | --- |
 | `runas <credential> <command> [args...]` | Run a command with a credential applied. |
 | `runas --on <host> [--tmux <name>] ...` | Run it on another machine over ssh; that machine stores nothing. |
+| `runas --via <host> ...`, `runas --on <host> --proxy ...` | Send the tool's traffic through another machine. |
+| `agent-keys proxy serve` | The loopback CONNECT proxy those two use. |
 | `agent-keys init` | Create the identity and the store. |
 | `agent-keys add` / `import` | Store a credential (secret read from a prompt, stdin, or a file). |
 | `agent-keys list` / `show` | Show metadata only: provider, owner, purpose, scopes, expiry, last use. |
