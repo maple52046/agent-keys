@@ -2,11 +2,14 @@ import contextlib
 import io
 import json
 import os
+import pty
+import select
 import shutil
 import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -119,3 +122,37 @@ class IsolatedTestCase(unittest.TestCase):
     @staticmethod
     def probe_output(proc: subprocess.CompletedProcess) -> dict:
         return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    def in_pty(self, argv: list[str], answers: list[tuple[str, str]], timeout: float = 30) -> tuple[int, str]:
+        """Run argv on a pseudo-terminal, typing each answer once its prompt (case-insensitive) appears."""
+        env = dict(os.environ)
+        env.pop("AGENT_KEYS_NONINTERACTIVE", None)
+        pid, fd = pty.fork()
+        if pid == 0:
+            try:
+                os.execvpe(argv[0], argv, env)
+            finally:
+                os._exit(127)
+        output, seen, pending = b"", 0, list(answers)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([fd], [], [], 0.1)
+            if ready:
+                try:
+                    chunk = os.read(fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                output += chunk
+            while pending and pending[0][0].lower().encode() in output[seen:].lower():
+                seen = len(output)
+                os.write(fd, pending.pop(0)[1].encode() + b"\n")
+        else:
+            os.kill(pid, 9)
+        _, status = os.waitpid(pid, 0)
+        os.close(fd)
+        return os.waitstatus_to_exitcode(status), output.decode(errors="replace")
+
+    def agent_keys_argv(self, *args: str) -> list[str]:
+        return [sys.executable, str(ROOT / "bin" / "agent-keys"), *args]

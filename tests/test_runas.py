@@ -49,6 +49,20 @@ class RunasTest(IsolatedTestCase):
         self.assertFalse(Path(out["settings_path"]).exists())
         self.assertEqual(out["argv"][-2:], ["-p", "hi"])
 
+    def test_machine_variable_override(self):
+        code, out, err = self.cli("var", "set", "gw", "gateway", "https://127.0.0.1:59527")
+        self.assertEqual(code, 0, err)
+        code, out, _ = self.cli("var", "list", "gw")
+        self.assertIn("gw.gateway = https://127.0.0.1:59527  (this machine)", out)
+        proc = self.runas("alice-gw", "claude", "-p", "hi")
+        out = self.probe_output(proc)
+        self.assertEqual(out["settings"]["env"]["ANTHROPIC_BASE_URL"], "https://127.0.0.1:59527/anthropic")
+        code, _, err = self.cli("var", "set", "gw", "unknown", "x")
+        self.assertEqual(code, 2, err)
+        self.cli("var", "unset", "gw", "gateway")
+        out = self.probe_output(self.runas("alice-gw", "claude"))
+        self.assertEqual(out["settings"]["env"]["ANTHROPIC_BASE_URL"], "https://llm-gateway.example.com/anthropic")
+
     def test_exit_code_is_propagated_in_supervised_mode(self):
         proc = self.runas("alice-gw", "claude", env={"PROBE_EXIT": "7"})
         self.assertEqual(proc.returncode, 7)

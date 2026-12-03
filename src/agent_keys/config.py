@@ -34,6 +34,7 @@ class Config:
     nodes: dict[str, Node] = field(default_factory=dict)
     broker: dict[str, str] = field(default_factory=dict)
     shim_dir: str = ""
+    provider_vars: dict[str, dict[str, str]] = field(default_factory=dict)
 
     def to_toml(self) -> dict:
         doc: dict = {}
@@ -41,6 +42,8 @@ class Config:
             doc["shim_dir"] = self.shim_dir
         if self.defaults:
             doc["defaults"] = dict(sorted(self.defaults.items()))
+        if any(self.provider_vars.values()):
+            doc["provider_vars"] = {k: dict(sorted(v.items())) for k, v in sorted(self.provider_vars.items()) if v}
         if self.tools:
             doc["tools"] = {k: list(v) for k, v in sorted(self.tools.items())}
         if self.broker:
@@ -76,6 +79,9 @@ def load() -> Config:
         nodes=nodes,
         broker={k: str(v) for k, v in raw.get("broker", {}).items()},
         shim_dir=str(raw.get("shim_dir", "")),
+        provider_vars={
+            name: {k: str(v) for k, v in values.items()} for name, values in raw.get("provider_vars", {}).items()
+        },
     )
 
 

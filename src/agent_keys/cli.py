@@ -8,7 +8,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from . import __version__, config, identity, paths, providers, store
+from . import __version__, config, identity, nodes, paths, providers, store
 from .errors import AgentKeysError, UsageError
 from .fsutil import memory_fs_type
 
@@ -194,10 +194,13 @@ def cmd_check(args: argparse.Namespace) -> int:
     if not names:
         raise UsageError("name a credential or pass --all")
     ident = identity.load()
+    cfg = config.load()
     failed = 0
     for name in names:
         meta = store.load_meta(name)
-        result = providers.run_check(providers.get(meta.provider), store.read_secret(name, ident))
+        provider = providers.get(meta.provider)
+        values = providers.variables(provider, cfg.provider_vars)
+        result = providers.run_check(provider, store.read_secret(name, ident), values)
         if result.ok is None:
             print(f"{name}: skipped ({result.detail})")
             continue
@@ -291,11 +294,115 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
 
 
 def cmd_status(_args: argparse.Namespace) -> int:
+    cfg = config.load()
     print(f"identity:    {identity.mode()}")
     if identity.exists():
         print(f"recipient:   {identity.recipient()}")
     print(f"config:      {paths.config_dir()}")
     print(f"store:       {paths.creds_dir()} ({len(store.names())} credentials)")
+    if cfg.nodes:
+        print(f"nodes:       {', '.join(sorted(cfg.nodes))}")
+    return 0
+
+
+def cmd_var_list(args: argparse.Namespace) -> int:
+    cfg = config.load()
+    for provider in providers.load_all().values():
+        if args.provider and provider.name != args.provider:
+            continue
+        overrides = cfg.provider_vars.get(provider.name, {})
+        for name, value in providers.variables(provider, cfg.provider_vars).items():
+            origin = "this machine" if name in overrides else "default"
+            print(f"{provider.name}.{name} = {value}  ({origin})")
+    return 0
+
+
+def cmd_var_set(args: argparse.Namespace) -> int:
+    provider = providers.get(args.provider)
+    if args.name not in provider.vars:
+        known = ", ".join(sorted(provider.vars)) or "none"
+        raise UsageError(f"provider {provider.name} has no variable {args.name!r} (variables: {known})")
+    providers.validate_var_value(provider.name, args.name, args.value)
+    cfg = config.load()
+    cfg.provider_vars.setdefault(provider.name, {})[args.name] = args.value
+    config.save(cfg)
+    print(f"{provider.name}.{args.name} = {args.value} on this machine")
+    return 0
+
+
+def cmd_var_unset(args: argparse.Namespace) -> int:
+    cfg = config.load()
+    removed = cfg.provider_vars.get(args.provider, {}).pop(args.name, None)
+    config.save(cfg)
+    print(f"{args.provider}.{args.name} reset to its default" if removed is not None else "nothing to unset")
+    return 0
+
+
+def cmd_unlock(args: argparse.Namespace) -> int:
+    expiry = identity.unlock(identity.parse_duration(args.ttl))
+    until = dt.datetime.fromtimestamp(expiry).astimezone().strftime("%Y-%m-%d %H:%M %Z")
+    print(f"identity unlocked until {until}; lock it earlier with: agent-keys lock")
+    return 0
+
+
+def cmd_lock(_args: argparse.Namespace) -> int:
+    removed = identity.lock()
+    print("identity locked" if removed else "identity was not unlocked")
+    return 0
+
+
+def cmd_node_add(args: argparse.Namespace) -> int:
+    cfg = config.load()
+    recipient = args.recipient or ""
+    if args.fetch_recipient:
+        if not args.ssh:
+            raise UsageError("--fetch-recipient needs --ssh")
+        recipient = nodes.fetch_recipient(args.ssh)
+    node = nodes.add(cfg, args.name, recipient, args.ssh or "", args.trust)
+    print(f"added node {node.name} ({node.trust})")
+    return 0
+
+
+def cmd_node_list(args: argparse.Namespace) -> int:
+    cfg = config.load()
+    if args.json:
+        print(json.dumps({name: node.to_toml() for name, node in cfg.nodes.items()}, indent=2))
+        return 0
+    if not cfg.nodes:
+        print("no nodes; add one with: agent-keys node add <name> --ssh <alias> --fetch-recipient")
+    for node in cfg.nodes.values():
+        print(nodes.describe(node))
+    return 0
+
+
+def cmd_node_grant(args: argparse.Namespace) -> int:
+    added = nodes.grant(config.load(), args.node, args.names)
+    print(
+        f"granted {', '.join(added) or 'nothing new'} to {args.node}; copy them with: agent-keys node sync {args.node}"
+    )
+    return 0
+
+
+def cmd_node_revoke(args: argparse.Namespace) -> int:
+    removed = nodes.revoke(config.load(), args.node, args.names)
+    print(f"revoked {', '.join(removed) or 'nothing'} from {args.node}")
+    if removed:
+        print(
+            f"run `agent-keys node sync {args.node}` to delete its copies; "
+            "rotate the keys at their providers if the node may be compromised"
+        )
+    return 0
+
+
+def cmd_node_rm(args: argparse.Namespace) -> int:
+    _confirm(f"remove node {args.node} and re-encrypt its credentials without it?", args.yes)
+    names = nodes.remove(config.load(), args.node)
+    print(f"removed node {args.node}; re-encrypted: {', '.join(names) or 'nothing'}")
+    return 0
+
+
+def cmd_node_sync(args: argparse.Namespace) -> int:
+    print(nodes.sync(config.load(), args.node))
     return 0
 
 
@@ -371,6 +478,56 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("status", help="show identity and store status")
     p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("var", help="provider variables overridden on this machine (such as a gateway URL)")
+    vsub = p.add_subparsers(dest="var_command", metavar="<action>", required=True)
+    q = vsub.add_parser("list", help="show provider variables and where their values come from")
+    q.add_argument("provider", nargs="?")
+    q.set_defaults(func=cmd_var_list)
+    q = vsub.add_parser("set", help="override a provider variable on this machine")
+    q.add_argument("provider")
+    q.add_argument("name")
+    q.add_argument("value")
+    q.set_defaults(func=cmd_var_set)
+    q = vsub.add_parser("unset", help="return a provider variable to its default")
+    q.add_argument("provider")
+    q.add_argument("name")
+    q.set_defaults(func=cmd_var_unset)
+
+    p = sub.add_parser("unlock", help="unlock a passphrase-protected identity for a limited time")
+    p.add_argument("--ttl", default="8h", help="how long to stay unlocked, such as 30m, 8h or 1d (default 8h)")
+    p.set_defaults(func=cmd_unlock)
+
+    p = sub.add_parser("lock", help="forget an unlocked identity now")
+    p.set_defaults(func=cmd_lock)
+
+    p = sub.add_parser("node", help="machines that may use some of your credentials")
+    nsub = p.add_subparsers(dest="node_command", metavar="<action>", required=True)
+    q = nsub.add_parser("add", help="register a node")
+    q.add_argument("name")
+    q.add_argument("--ssh", help="ssh alias or host used to reach the node")
+    q.add_argument("--recipient", help="the node's age recipient (agent-keys recipient on the node)")
+    q.add_argument("--fetch-recipient", action="store_true", help="read the recipient over ssh")
+    q.add_argument("--trust", default="enrolled", choices=config.TRUST_LEVELS)
+    q.set_defaults(func=cmd_node_add)
+    q = nsub.add_parser("list", help="list nodes")
+    q.add_argument("--json", action="store_true")
+    q.set_defaults(func=cmd_node_list)
+    q = nsub.add_parser("grant", help="let a node decrypt credentials (re-encrypts them)")
+    q.add_argument("node")
+    q.add_argument("names", nargs="+")
+    q.set_defaults(func=cmd_node_grant)
+    q = nsub.add_parser("revoke", help="stop a node from decrypting credentials (re-encrypts them)")
+    q.add_argument("node")
+    q.add_argument("names", nargs="+")
+    q.set_defaults(func=cmd_node_revoke)
+    q = nsub.add_parser("rm", help="remove a node")
+    q.add_argument("node")
+    q.add_argument("--yes", action="store_true")
+    q.set_defaults(func=cmd_node_rm)
+    q = nsub.add_parser("sync", help="copy a node's granted credentials to it over ssh")
+    q.add_argument("node")
+    q.set_defaults(func=cmd_node_sync)
     return parser
 
 
