@@ -2,7 +2,9 @@
 
 Built-in providers ship in agent_keys/providers/. Files in ~/.config/agent-keys/providers.d/ add providers or
 replace a built-in one with the same name. Placeholders: "{secret}" (environment values, file contents and check
-headers only, never command-line arguments or URLs) and "{file:<name>}" (command-line arguments only).
+headers only, never command-line arguments or URLs), "{file:<name>}" (command-line arguments only), and
+"{var:<name>}" (anywhere), whose defaults come from the provider's [vars] table and can be overridden per machine
+in config.toml, for example when a machine reaches the gateway through a tunnel on another port.
 """
 
 import re
@@ -18,6 +20,8 @@ from .errors import AgentKeysError
 
 SECRET = "{secret}"  # noqa: S105 - a placeholder, not a credential
 FILE_REF = re.compile(r"\{file:([a-z0-9_-]+)\}")
+VAR_REF = re.compile(r"\{var:([a-z0-9_-]+)\}")
+VAR_NAME = re.compile(r"^[a-z0-9_-]+$")
 KINDS = ("llm", "service")
 FILE_FORMATS = ("json", "text")
 BUILTIN_DIR = Path(__file__).parent / "providers"
@@ -45,6 +49,7 @@ class Provider:
     env: dict[str, str] = field(default_factory=dict)
     tools: dict[str, ToolSpec] = field(default_factory=dict)
     check: dict = field(default_factory=dict)
+    vars: dict[str, str] = field(default_factory=dict)
 
     @property
     def builtin(self) -> bool:
@@ -63,6 +68,25 @@ def _strings(value, where: str) -> dict[str, str]:
     if not isinstance(value, dict) or not all(isinstance(v, str) for v in value.values()):
         raise AgentKeysError(f"{where} must be a table of strings")
     return dict(value)
+
+
+def _all_strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, list):
+        for item in value:
+            yield from _all_strings(item)
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _all_strings(item)
+
+
+def validate_var_value(provider: str, name: str, value: str) -> str:
+    if not VAR_NAME.match(name):
+        raise AgentKeysError(f"provider {provider}: invalid variable name {name!r}")
+    if "{" in value or "}" in value:
+        raise AgentKeysError(f"provider {provider}: variable {name} must not contain braces")
+    return value
 
 
 def parse(path: Path) -> Provider:
@@ -96,8 +120,15 @@ def parse(path: Path) -> Provider:
     url = str(check.get("url", ""))
     if SECRET in url:
         raise AgentKeysError(f"{where}: check.url must not contain {SECRET}; use a header")
-    if url and not url.startswith(("https://", "http://")):
+    if url and not url.startswith(("https://", "http://", "{var:")):
         raise AgentKeysError(f"{where}: check.url must be an http or https URL")
+    declared = _strings(raw.get("vars", {}), f"{where}: vars")
+    for var_name, value in declared.items():
+        validate_var_value(name, var_name, value)
+    templates = [raw.get("env", {}), raw.get("tools", {}), check]
+    referenced = {ref for text in _all_strings(templates) for ref in VAR_REF.findall(text)}
+    if missing := sorted(referenced - set(declared)):
+        raise AgentKeysError(f"{where}: undefined variables {', '.join(missing)}; declare them in [vars]")
     return Provider(
         name=name,
         kind=kind,
@@ -106,7 +137,22 @@ def parse(path: Path) -> Provider:
         env=_strings(raw.get("env", {}), f"{where}: env"),
         tools=tools,
         check=check,
+        vars=declared,
     )
+
+
+def variables(provider: Provider, overrides: dict[str, dict[str, str]]) -> dict[str, str]:
+    """The provider's variables with this machine's overrides from config.toml applied."""
+    result = dict(provider.vars)
+    for name, value in overrides.get(provider.name, {}).items():
+        if name not in provider.vars:
+            raise AgentKeysError(f"config.toml sets unknown variable {name!r} for provider {provider.name}")
+        result[name] = validate_var_value(provider.name, name, value)
+    return result
+
+
+def expand(text: str, values: dict[str, str]) -> str:
+    return VAR_REF.sub(lambda m: values[m.group(1)], text)
 
 
 def load_all() -> dict[str, Provider]:
@@ -132,14 +178,20 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def run_check(provider: Provider, secret: str, timeout: float = 15.0) -> CheckResult:
+def run_check(
+    provider: Provider, secret: str, values: dict[str, str] | None = None, timeout: float = 15.0
+) -> CheckResult:
     spec = provider.check
     if not spec or not spec.get("url"):
         return CheckResult(None, detail=f"provider {provider.name} defines no check")
-    headers = {k: str(v).replace(SECRET, secret) for k, v in spec.get("headers", {}).items()}
+    values = provider.vars if values is None else values
+    url = expand(str(spec["url"]), values)
+    if not url.startswith(("https://", "http://")):
+        return CheckResult(False, detail=f"check URL is not http or https: {url}")
+    headers = {k: expand(str(v), values).replace(SECRET, secret) for k, v in spec.get("headers", {}).items()}
     expect = spec.get("expect_status", [200])
     expect = [expect] if isinstance(expect, int) else list(expect)
-    request = urllib.request.Request(spec["url"], method=spec.get("method", "GET"), headers=headers)  # noqa: S310
+    request = urllib.request.Request(url, method=spec.get("method", "GET"), headers=headers)  # noqa: S310
     opener = urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(context=ssl.create_default_context()))
     try:
         with opener.open(request, timeout=timeout) as response:

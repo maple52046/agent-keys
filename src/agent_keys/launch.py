@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .errors import AgentKeysError
 from .fsutil import write_private
-from .providers import FILE_REF, SECRET, Provider
+from .providers import FILE_REF, SECRET, Provider, expand
 
 KEEP_IN_CLEAN_ENV = {
     "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "TERM", "COLORTERM", "TZ", "TMPDIR",
@@ -30,13 +30,13 @@ class LaunchPlan:
     secret_env: set[str] = field(default_factory=set)
 
 
-def _substitute(value, secret: str):
+def _substitute(value, secret: str, values: dict[str, str]):
     if isinstance(value, str):
-        return value.replace(SECRET, secret)
+        return expand(value, values).replace(SECRET, secret)
     if isinstance(value, list):
-        return [_substitute(v, secret) for v in value]
+        return [_substitute(v, secret, values) for v in value]
     if isinstance(value, dict):
-        return {k: _substitute(v, secret) for k, v in value.items()}
+        return {k: _substitute(v, secret, values) for k, v in value.items()}
     return value
 
 
@@ -46,8 +46,10 @@ def build(
     secret: str,
     extra_env: list[str],
     file_path: Callable[[str], str],
+    values: dict[str, str] | None = None,
 ) -> LaunchPlan:
     """Build the environment, extra arguments and private files that apply `secret` to `tool`."""
+    values = provider.vars if values is None else values
     if tool is not None and tool not in provider.tools and not extra_env:
         raise AgentKeysError(
             f"provider {provider.name!r} has no adapter for {tool}; "
@@ -60,7 +62,7 @@ def build(
         sources.append(spec.env)
     for source in sources:
         for key, template in source.items():
-            plan.env[key] = template.replace(SECRET, secret)
+            plan.env[key] = _substitute(template, secret, values)
             if SECRET in template:
                 plan.secret_env.add(key)
     for var in extra_env:
@@ -68,11 +70,11 @@ def build(
         plan.secret_env.add(var)
     if spec:
         for name, fspec in spec.files.items():
-            content = _substitute(fspec.content, secret)
+            content = _substitute(fspec.content, secret, values)
             text = json.dumps(content, indent=2) if fspec.format == "json" else str(content)
             plan.files[name] = text.encode()
             plan.file_paths[name] = file_path(name)
-        plan.args = [FILE_REF.sub(lambda m: plan.file_paths[m.group(1)], arg) for arg in spec.args]
+        plan.args = [FILE_REF.sub(lambda m: plan.file_paths[m.group(1)], expand(arg, values)) for arg in spec.args]
     if not plan.env and not plan.files:
         raise AgentKeysError(
             f"provider {provider.name!r} does not say how to pass the credential to this command; "

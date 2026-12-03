@@ -65,6 +65,22 @@ class BuildTest(IsolatedTestCase):
         self.assertEqual(plan.env, {"CURSOR_API_KEY": SECRET, "MY_KEY": SECRET})
         self.assertEqual(plan.secret_env, {"CURSOR_API_KEY", "MY_KEY"})
 
+    def test_variables_and_machine_overrides(self):
+        values = providers.variables(self.gateway, {"my-gateway": {"gateway": "https://127.0.0.1:59527"}})
+        plan = launch.build(self.gateway, "claude", SECRET, [], lambda n: f"/run/{n}", values)
+        self.assertIn(b'"ANTHROPIC_BASE_URL": "https://127.0.0.1:59527/anthropic"', plan.files["settings"])
+        plan = launch.build(self.gateway, "codex", SECRET, [], str, values)
+        self.assertIn('model_providers.agentkeys.base_url="https://127.0.0.1:59527/openai/v1"', plan.args)
+        with self.assertRaises(errors.AgentKeysError):
+            providers.variables(self.gateway, {"my-gateway": {"nope": "x"}})
+        with self.assertRaises(errors.AgentKeysError):
+            providers.variables(self.gateway, {"my-gateway": {"gateway": "{secret}"}})
+
+    def test_undefined_variable_is_rejected(self):
+        bad = write(self.tmp / "v.toml", '[env]\nX = "{var:missing}"\n')
+        with self.assertRaises(errors.AgentKeysError):
+            providers.parse(bad)
+
     def test_describe_masks_secrets(self):
         plan = launch.build(self.gateway, "claude", SECRET, [], lambda n: f"/run/{n}")
         text = "\n".join(launch.describe(plan, ["claude", *plan.args], "/usr/bin/claude"))

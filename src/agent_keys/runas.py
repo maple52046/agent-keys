@@ -128,7 +128,8 @@ def run(opts: Options) -> int:
             run_dir = Path(tempfile.mkdtemp(prefix=f"{name}-", dir=parent))
         return str(run_dir / file_name)
 
-    plan = launch.build(provider, tool, secret, opts.env_vars, file_path)
+    values = providers.variables(provider, cfg.provider_vars)
+    plan = launch.build(provider, tool, secret, opts.env_vars, file_path, values)
     env = launch.base_env(opts.clean_env)
     env.update(plan.env)
     env["AGENT_KEYS_ACTIVE"] = name
