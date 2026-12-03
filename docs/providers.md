@@ -26,6 +26,9 @@ expires = "Example-Token-Expiration"   # first 10 characters recorded as the exp
 [env]                        # applied to every command, including unknown ones such as scripts
 EXAMPLE_API_KEY = "{secret}"
 
+[vars]                       # optional defaults for {var:NAME}; override per machine with agent-keys var set
+gateway = "https://gateway.example.com"
+
 [tools.codex]                # applied when the command is the codex tool
 env = { SOME_VAR = "{secret}" }
 args = ["-c", 'model_provider="x"']             # inserted right after the program name
@@ -43,6 +46,9 @@ ANTHROPIC_CUSTOM_HEADERS = "X-Api-Key: {secret}"
 
 - `{secret}` is replaced with the secret in `env` values, file contents and check headers. It is rejected in
   `args` and in `check.url`, because command lines and URLs end up in process lists and logs.
+- `{var:NAME}` is allowed everywhere and is replaced first. Defaults come from `[vars]`; a machine overrides
+  them in its own `config.toml` (`agent-keys var set <provider> <name> <value>`), which `node sync` never
+  overwrites. Values must not contain braces.
 - `{file:NAME}` is allowed only in `args`. runas writes the file to a fresh directory under the runtime
   directory (tmpfs, mode `0700`), with mode `0600`, keeps running while the command runs, and deletes the
   directory when the command exits.
