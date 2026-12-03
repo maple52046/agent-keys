@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from agent_keys import cli  # noqa: E402
 
-SECRET = "test-secret-0123456789abcdef"
+SECRET = "test-secret-0123456789abcdef"  # gitleaks:allow
 
 PROBE = textwrap.dedent(
     """\
