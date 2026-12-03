@@ -42,7 +42,9 @@ runas bob-cursor agent -p "summarise the open TODOs"
 runas --dry-run alice-gateway claude -p hi        # see what would be injected, secrets masked
 ```
 
-To use credentials on other machines, see [`docs/nodes.md`](docs/nodes.md).
+To use credentials on other machines, see [`docs/nodes.md`](docs/nodes.md). To give each tool a default
+credential (so a plain `codex` uses Alice's key while `claude` keeps its own login), see
+[`docs/defaults.md`](docs/defaults.md).
 
 A corporate gateway needs a provider file first; copy
 [`examples/providers/apim-gateway.toml`](examples/providers/apim-gateway.toml) to
@@ -76,12 +78,15 @@ A corporate gateway needs a provider file first; copy
 | `agent-keys unlock` / `lock` | Unlock a passphrase-protected identity for a limited time, or forget it now. |
 | `agent-keys node add/grant/revoke/sync/rm/list` | Let another machine use a subset of your credentials. |
 | `agent-keys var list/set/unset` | Override a provider variable (such as a gateway URL) on this machine. |
+| `agent-keys default list/set/unset` | Choose the credential a tool uses when none is named. |
+| `agent-keys shim install/uninstall` | Make plain `codex`, `claude` and `agent` use their defaults. |
 
 Run any command with `--help` for details.
 
 ### How runas applies a credential
 
 - The first argument is the credential when a credential of that name exists; `--cred NAME` is explicit.
+  Without one, the tool's default applies; `--none` runs the tool with no credential.
 - The command's name selects the tool adapter: `codex`, `claude`, `agent` / `cursor-agent`, `gh`, `git`.
   When the command is a known tool and the credential's provider has no adapter for it, runas refuses instead
   of silently letting the tool fall back to its own login. Other commands get the provider's generic
