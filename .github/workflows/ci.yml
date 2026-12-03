@@ -22,7 +22,7 @@ jobs:
       - name: Install age
         run: sudo apt-get update && sudo apt-get install -y age
       - name: Lint
-        run: pipx run ruff check .
+        run: pipx run ruff check . && pipx run ruff format --check .
       - name: Unit tests
         run: python -m unittest discover -s tests -v
 

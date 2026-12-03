@@ -1,0 +1,389 @@
+"""agent-keys: manage encrypted credentials."""
+
+import argparse
+import datetime as dt
+import getpass
+import json
+import shutil
+import sys
+from pathlib import Path
+
+from . import __version__, config, identity, paths, providers, store
+from .errors import AgentKeysError, UsageError
+from .fsutil import memory_fs_type
+
+
+def _confirm(prompt: str, assume_yes: bool) -> None:
+    if assume_yes:
+        return
+    if not (sys.stdin.isatty() and sys.stderr.isatty()):
+        raise UsageError("confirmation needed; pass --yes")
+    print(f"{prompt} [y/N] ", end="", file=sys.stderr, flush=True)
+    if sys.stdin.readline().strip().lower() not in ("y", "yes"):
+        raise AgentKeysError("cancelled")
+
+
+def _read_secret_input(name: str, from_file: str | None) -> bytes:
+    if from_file:
+        path = Path(from_file)
+        try:
+            return path.read_bytes()
+        except OSError as exc:
+            raise AgentKeysError(f"{path}: {exc.strerror}") from None
+    if sys.stdin.isatty():
+        return getpass.getpass(f"secret for {name} (input hidden): ").encode()
+    return sys.stdin.buffer.read()
+
+
+def _meta_args(p: argparse.ArgumentParser, provider_required: bool) -> None:
+    p.add_argument("--provider", required=provider_required, help="provider name (see: agent-keys providers)")
+    p.add_argument("--owner", help="who the credential belongs to")
+    p.add_argument("--purpose", help="what it is for")
+    p.add_argument("--scope", action="append", dest="scopes", help="a scope or permission (repeatable)")
+    p.add_argument("--expires", help="expiry date, YYYY-MM-DD")
+    p.add_argument("--source", help="where it was created (URL or note)")
+    p.add_argument("--revoke-url", help="where to revoke it")
+    p.add_argument("--notes", help="free-form notes (no secrets)")
+
+
+def _apply_meta(meta: store.Meta, args: argparse.Namespace) -> None:
+    for attr in ("owner", "purpose", "source", "revoke_url", "notes"):
+        value = getattr(args, attr, None)
+        if value is not None:
+            setattr(meta, attr, value)
+    if getattr(args, "scopes", None) is not None:
+        meta.scopes = [s for s in args.scopes if s]
+    if getattr(args, "expires", None) is not None:
+        meta.expires = store.validate_date(args.expires)
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    recipient = identity.create(passphrase=args.passphrase)
+    paths.ensure_private_dir(paths.creds_dir())
+    print(f"identity created in {paths.config_dir()} ({identity.mode()})")
+    print(f"recipient: {recipient}")
+    print("Keep an offline backup of the identity: agent-keys identity backup --out <file>")
+    return 0
+
+
+def cmd_recipient(_args: argparse.Namespace) -> int:
+    print(identity.recipient())
+    return 0
+
+
+def cmd_identity_backup(args: argparse.Namespace) -> int:
+    out = Path(args.out)
+    if out.exists():
+        raise AgentKeysError(f"{out} already exists")
+    identity.backup(out)
+    print(f"passphrase-protected identity written to {out}")
+    return 0
+
+
+def _store_new(args: argparse.Namespace, secret: bytes) -> store.Meta:
+    store.validate_name(args.name)
+    providers.get(args.provider)
+    if store.exists(args.name) and not args.force:
+        raise AgentKeysError(f"credential {args.name!r} exists; pass --force to replace it")
+    meta = store.Meta(name=args.name, provider=args.provider)
+    _apply_meta(meta, args)
+    store.put(meta, secret, config.load())
+    return meta
+
+
+def cmd_add(args: argparse.Namespace) -> int:
+    store.validate_name(args.name)
+    providers.get(args.provider)
+    if store.exists(args.name) and not args.force:
+        raise AgentKeysError(f"credential {args.name!r} exists; pass --force to replace it")
+    meta = _store_new(args, _read_secret_input(args.name, args.from_file))
+    print(f"stored {meta.name} (provider {meta.provider}, encrypted to: {', '.join(meta.recipients)})")
+    return 0
+
+
+def cmd_import(args: argparse.Namespace) -> int:
+    path = Path(args.path)
+    meta = _store_new(args, _read_secret_input(args.name, str(path)))
+    print(f"stored {meta.name} (provider {meta.provider}, encrypted to: {', '.join(meta.recipients)})")
+    if args.delete:
+        path.unlink()
+        print(f"deleted {path} (rotate the key if copies of that file may exist elsewhere)")
+    elif path.stat().st_mode & 0o077:
+        print(f"warning: {path} is readable by other users; delete it once the import is verified")
+    return 0
+
+
+def _local_time(timestamp: str) -> str:
+    if not timestamp:
+        return ""
+    try:
+        return dt.datetime.fromisoformat(timestamp).astimezone().isoformat(timespec="minutes")
+    except ValueError:
+        return timestamp
+
+
+def _row(meta: store.Meta, used: dict[str, str]) -> dict:
+    return {
+        "name": meta.name,
+        "provider": meta.provider,
+        "owner": meta.owner,
+        "purpose": meta.purpose,
+        "scopes": meta.scopes,
+        "expires": meta.expires,
+        "status": meta.expiry_status(),
+        "last_used": _local_time(used.get(meta.name, "")),
+        "recipients": meta.recipients,
+    }
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    used = store.last_used()
+    rows = [_row(m, used) for m in store.all_meta()]
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    if not rows:
+        print("no credentials; add one with: agent-keys add <name> --provider <provider>")
+        return 0
+    headers = ("NAME", "PROVIDER", "OWNER", "PURPOSE", "EXPIRES", "LAST USED")
+    table = [
+        (
+            r["name"],
+            r["provider"],
+            r["owner"],
+            (r["purpose"][:37] + "...") if len(r["purpose"]) > 40 else r["purpose"],
+            f"{r['expires']} ({r['status']})" if r["status"] else r["expires"],
+            r["last_used"][:10],
+        )
+        for r in rows
+    ]
+    widths = [max(len(h), *(len(row[i]) for row in table)) for i, h in enumerate(headers)]
+    for row in (headers, *table):
+        print("  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)).rstrip())
+    return 0
+
+
+def cmd_show(args: argparse.Namespace) -> int:
+    meta = store.load_meta(args.name)
+    row = _row(meta, store.last_used())
+    row.update(created=meta.created, source=meta.source, revoke_url=meta.revoke_url, notes=meta.notes)
+    if meta.synced_from:
+        row["synced_from"] = meta.synced_from
+    if args.json:
+        print(json.dumps(row, indent=2))
+        return 0
+    for key, value in row.items():
+        if value:
+            print(f"{key + ':':12} {', '.join(value) if isinstance(value, list) else value}")
+    return 0
+
+
+def cmd_edit(args: argparse.Namespace) -> int:
+    meta = store.load_meta(args.name)
+    if args.provider:
+        providers.get(args.provider)
+        meta.provider = args.provider
+    _apply_meta(meta, args)
+    store.save_meta(meta)
+    print(f"updated metadata of {meta.name}")
+    return 0
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    names = store.names() if args.all else args.names
+    if not names:
+        raise UsageError("name a credential or pass --all")
+    ident = identity.load()
+    failed = 0
+    for name in names:
+        meta = store.load_meta(name)
+        result = providers.run_check(providers.get(meta.provider), store.read_secret(name, ident))
+        if result.ok is None:
+            print(f"{name}: skipped ({result.detail})")
+            continue
+        state = "ok" if result.ok else "FAILED"
+        detail = f"HTTP {result.status}" if result.status else result.detail
+        extra = "".join(f", {k}: {v}" for k, v in result.report.items())
+        print(f"{name}: {state} ({detail}{extra})")
+        failed += not result.ok
+        if args.update and result.ok and result.report:
+            if "scopes" in result.report:
+                meta.scopes = [s.strip() for s in result.report["scopes"].split(",") if s.strip()]
+            if "expires" in result.report:
+                meta.expires = result.report["expires"][:10]
+            store.save_meta(meta)
+    return 1 if failed else 0
+
+
+def cmd_reveal(args: argparse.Namespace) -> int:
+    meta = store.load_meta(args.name)
+    if not sys.stdout.isatty() and not args.yes:
+        raise UsageError("stdout is not a terminal; pass --yes to print the secret anyway")
+    if sys.stdout.isatty():
+        _confirm(f"print the secret of {meta.name} on this terminal?", args.yes)
+    secret = store.read_secret(meta.name)
+    sys.stdout.write(secret + ("\n" if sys.stdout.isatty() else ""))
+    return 0
+
+
+def cmd_rm(args: argparse.Namespace) -> int:
+    store.load_meta(args.name)
+    _confirm(f"delete credential {args.name}? (this does not revoke it at the provider)", args.yes)
+    store.remove(args.name)
+    print(f"deleted {args.name}; revoke it at the provider if it may have leaked")
+    return 0
+
+
+def cmd_providers(args: argparse.Namespace) -> int:
+    rows = []
+    for provider in providers.load_all().values():
+        rows.append(
+            {
+                "name": provider.name,
+                "kind": provider.kind,
+                "tools": sorted(provider.tools),
+                "source": "built-in" if provider.builtin else str(provider.source),
+                "description": provider.description,
+            }
+        )
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    for row in rows:
+        tools_text = ", ".join(row["tools"]) or "-"
+        print(f"{row['name']:16} {row['kind']:8} tools: {tools_text:28} {row['source']}")
+    return 0
+
+
+def cmd_doctor(_args: argparse.Namespace) -> int:
+    problems = 0
+
+    def report(level: str, text: str) -> None:
+        nonlocal problems
+        problems += level == "FAIL"
+        print(f"[{level}] {text}")
+
+    for binary in ("age", "age-keygen"):
+        found = shutil.which(binary)
+        report("ok" if found else "FAIL", f"{binary}: {found or 'not found on PATH'}")
+    report("ok" if identity.exists() else "FAIL", f"identity: {identity.mode()}")
+    for path in (paths.config_dir(), paths.creds_dir()):
+        if path.exists():
+            loose = path.stat().st_mode & 0o077
+            report("WARN" if loose else "ok", f"{path}: mode {oct(path.stat().st_mode & 0o777)}")
+    if paths.identity_file().exists() and paths.identity_file().stat().st_mode & 0o077:
+        report("FAIL", f"{paths.identity_file()} is readable by other users")
+    runtime = paths.runtime_dir()
+    fstype = memory_fs_type(runtime.parent if not runtime.exists() else runtime)
+    report("ok" if fstype in ("tmpfs", "ramfs") else "WARN", f"runtime dir {runtime}: {fstype or 'unknown'}")
+    known = providers.load_all()
+    cfg = config.load()
+    for meta in store.all_meta():
+        if meta.provider not in known:
+            report("FAIL", f"{meta.name}: unknown provider {meta.provider!r}")
+        if identity.exists():
+            wanted = sorted(store.recipients_for(meta.name, cfg))
+            if wanted != sorted(meta.recipients):
+                report("WARN", f"{meta.name}: encrypted to {meta.recipients}, expected {wanted}; re-encrypt it")
+        if status := meta.expiry_status():
+            report("WARN", f"{meta.name}: {status}")
+    return 1 if problems else 0
+
+
+def cmd_status(_args: argparse.Namespace) -> int:
+    print(f"identity:    {identity.mode()}")
+    if identity.exists():
+        print(f"recipient:   {identity.recipient()}")
+    print(f"config:      {paths.config_dir()}")
+    print(f"store:       {paths.creds_dir()} ({len(store.names())} credentials)")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="agent-keys", description="Manage encrypted credentials.")
+    parser.add_argument("--version", action="version", version=f"agent-keys {__version__}")
+    sub = parser.add_subparsers(dest="command", metavar="<command>")
+
+    p = sub.add_parser("init", help="create the identity and the store")
+    p.add_argument("--passphrase", action="store_true", help="protect the identity with a passphrase")
+    p.set_defaults(func=cmd_init)
+
+    p = sub.add_parser("recipient", help="print this machine's public recipient")
+    p.set_defaults(func=cmd_recipient)
+
+    p = sub.add_parser("identity", help="identity maintenance")
+    isub = p.add_subparsers(dest="identity_command", metavar="<action>", required=True)
+    q = isub.add_parser("backup", help="write a passphrase-protected copy of the identity")
+    q.add_argument("--out", required=True)
+    q.set_defaults(func=cmd_identity_backup)
+
+    p = sub.add_parser("add", help="store a credential (secret from a hidden prompt, stdin, or --from-file)")
+    p.add_argument("name")
+    _meta_args(p, provider_required=True)
+    p.add_argument("--from-file", help="read the secret from a file")
+    p.add_argument("--force", action="store_true", help="replace an existing credential")
+    p.set_defaults(func=cmd_add)
+
+    p = sub.add_parser("import", help="store a credential from a plain-text key file")
+    p.add_argument("path")
+    p.add_argument("--name", required=True)
+    _meta_args(p, provider_required=True)
+    p.add_argument("--delete", action="store_true", help="delete the plain-text file after storing it")
+    p.add_argument("--force", action="store_true", help="replace an existing credential")
+    p.set_defaults(func=cmd_import)
+
+    p = sub.add_parser("list", help="list credentials (metadata only)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_list)
+
+    p = sub.add_parser("show", help="show a credential's metadata")
+    p.add_argument("name")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_show)
+
+    p = sub.add_parser("edit", help="change a credential's metadata")
+    p.add_argument("name")
+    _meta_args(p, provider_required=False)
+    p.set_defaults(func=cmd_edit)
+
+    p = sub.add_parser("check", help="ask the provider whether credentials still work")
+    p.add_argument("names", nargs="*")
+    p.add_argument("--all", action="store_true")
+    p.add_argument("--update", action="store_true", help="record reported scopes and expiry in the metadata")
+    p.set_defaults(func=cmd_check)
+
+    p = sub.add_parser("reveal", help="print a secret (for manual setup; never into an agent transcript)")
+    p.add_argument("name")
+    p.add_argument("--yes", action="store_true")
+    p.set_defaults(func=cmd_reveal)
+
+    p = sub.add_parser("rm", help="delete a credential")
+    p.add_argument("name")
+    p.add_argument("--yes", action="store_true")
+    p.set_defaults(func=cmd_rm)
+
+    p = sub.add_parser("providers", help="list providers")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_providers)
+
+    p = sub.add_parser("doctor", help="check the installation")
+    p.set_defaults(func=cmd_doctor)
+
+    p = sub.add_parser("status", help="show identity and store status")
+    p.set_defaults(func=cmd_status)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(sys.argv[1:] if argv is None else argv)
+    if not getattr(args, "func", None):
+        parser.print_help()
+        return 2
+    try:
+        return args.func(args)
+    except AgentKeysError as exc:
+        print(f"agent-keys: {exc}", file=sys.stderr)
+        return exc.exit_code
+    except KeyboardInterrupt:
+        return 130

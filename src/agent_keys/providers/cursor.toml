@@ -1,0 +1,11 @@
+name = "cursor"
+kind = "llm"
+description = "Cursor API key for the Cursor CLI (agent, cursor-agent) and scripts that call it."
+
+# Any command that is not a known tool, such as a script that starts the Cursor CLI, gets the key here.
+[env]
+CURSOR_API_KEY = "{secret}"
+
+# CURSOR_API_KEY takes precedence over a stored `agent login` when the CLI sends requests.
+[tools.cursor]
+env = { CURSOR_API_KEY = "{secret}" }

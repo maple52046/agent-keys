@@ -1,0 +1,162 @@
+"""runas: run a command with a credential applied."""
+
+import os
+import sys
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import __version__, config, fsutil, launch, paths, policy, providers, store, tools
+from .errors import AgentKeysError, UsageError
+
+USAGE = """\
+usage: runas [options] [credential] <command> [args...]
+
+Run <command> with a credential applied. The credential is decrypted when the command starts and reaches it
+through its environment (or a private file on tmpfs), never through the command line.
+
+The first argument is taken as the credential when a credential of that name exists; use --cred to be explicit.
+
+options:
+  --cred NAME       credential to use
+  --none            run the command without any credential
+  --tool TOOL       treat the command as TOOL (codex, claude, cursor, gh, git, ...) instead of guessing
+  --env VAR         also put the secret in VAR (repeatable); needed for commands no provider describes
+  --allow LIST      limit the credentials the command may use in turn (comma-separated; can only narrow)
+  --clean-env       pass only a minimal environment plus the credential
+  --dry-run         show what would run, with secrets masked, and exit
+  -h, --help        show this help
+  --version         show the version
+
+examples:
+  runas alice-gateway codex exec "fix the failing test"
+  runas bob-cursor agent -p "review this diff"
+  runas --env API_KEY ci-token ./deploy.sh
+"""
+
+VALUE_OPTIONS = {"--cred", "--tool", "--env", "--allow"}
+
+
+@dataclass
+class Options:
+    credential: str | None = None
+    none: bool = False
+    tool: str | None = None
+    env_vars: list[str] = field(default_factory=list)
+    allow: list[str] | None = None
+    clean_env: bool = False
+    dry_run: bool = False
+    command: list[str] = field(default_factory=list)
+
+
+def parse(argv: list[str]) -> Options:
+    opts = Options()
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--":
+            i += 1
+            break
+        if not arg.startswith("-") or arg == "-":
+            break
+        name, has_value, value = arg.partition("=")
+        if name in ("-h", "--help"):
+            print(USAGE, end="")
+            raise SystemExit(0)
+        if name == "--version":
+            print(f"runas (agent-keys) {__version__}")
+            raise SystemExit(0)
+        if name in VALUE_OPTIONS:
+            if not has_value:
+                i += 1
+                if i >= len(argv):
+                    raise UsageError(f"{name} needs a value")
+                value = argv[i]
+            if name == "--cred":
+                opts.credential = store.validate_name(value)
+            elif name == "--tool":
+                opts.tool = value
+            elif name == "--env":
+                opts.env_vars.append(value)
+            elif name == "--allow":
+                opts.allow = [v.strip() for v in value.split(",") if v.strip()]
+        elif name == "--none":
+            opts.none = True
+        elif name == "--clean-env":
+            opts.clean_env = True
+        elif name == "--dry-run":
+            opts.dry_run = True
+        else:
+            raise UsageError(f"unknown option {arg}; see runas --help")
+        i += 1
+    rest = argv[i:]
+    if opts.credential is None and not opts.none and len(rest) > 1 and store.exists(rest[0]):
+        opts.credential = rest.pop(0)
+    opts.command = rest
+    if opts.credential and opts.none:
+        raise UsageError("--none cannot be combined with a credential")
+    return opts
+
+
+def run(opts: Options) -> int:
+    if not opts.command:
+        raise UsageError("no command given; see runas --help")
+    cfg = config.load()
+    command = opts.command[0]
+    tool = opts.tool or tools.tool_for_command(command, cfg)
+    executable = tools.find_executable(command, [cfg.shim_dir])
+    name = opts.credential
+
+    if not name:
+        if not opts.none:
+            raise UsageError("no credential given; name one, or pass --none to run without")
+        if opts.dry_run:
+            print(f"executable: {executable}\nargv:       {' '.join(opts.command)}\ncredential: none")
+            return 0
+        os.execv(executable, opts.command)
+
+    meta = store.load_meta(name)
+    provider = providers.get(meta.provider)
+    secret = store.read_secret(name)
+
+    run_dir: Path | None = None
+
+    def file_path(file_name: str) -> str:
+        nonlocal run_dir
+        if run_dir is None:
+            parent = fsutil.ensure_memory_dir(paths.runtime_dir() / "run")
+            run_dir = Path(tempfile.mkdtemp(prefix=f"{name}-", dir=parent))
+        return str(run_dir / file_name)
+
+    plan = launch.build(provider, tool, secret, opts.env_vars, file_path)
+    env = launch.base_env(opts.clean_env)
+    env.update(plan.env)
+    env["AGENT_KEYS_ACTIVE"] = name
+    if opts.allow is not None:
+        env[policy.VAR] = policy.narrow(opts.allow)
+    argv = [command, *plan.args, *opts.command[1:]]
+
+    if opts.dry_run:
+        print(f"credential: {name} (provider {provider.name}, tool {tool or 'generic'})")
+        for line in launch.describe(plan, argv, executable):
+            print(line)
+        if run_dir is not None:
+            os.rmdir(run_dir)
+        return 0
+
+    store.record_use(name, tool or os.path.basename(command))
+    if run_dir is not None:
+        launch.write_files(plan)
+        return launch.supervise(executable, argv, env, run_dir)
+    os.execve(executable, argv, env)
+    return 0  # not reached
+
+
+def main(argv: list[str] | None = None) -> int:
+    try:
+        return run(parse(sys.argv[1:] if argv is None else argv))
+    except AgentKeysError as exc:
+        print(f"runas: {exc}", file=sys.stderr)
+        return exc.exit_code
+    except KeyboardInterrupt:
+        return 130

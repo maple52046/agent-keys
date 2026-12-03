@@ -1,0 +1,80 @@
+# Writing a provider
+
+A provider is a TOML file that says what a credential is for and how each tool receives it. Built-in providers
+ship in [`src/agent_keys/providers/`](../src/agent_keys/providers/). Put your own in
+`~/.config/agent-keys/providers.d/<name>.toml`; a file there replaces a built-in provider with the same `name`.
+
+List what is loaded with `agent-keys providers`.
+
+## Fields
+
+```toml
+name = "my-gateway"          # defaults to the file name
+kind = "llm"                 # "llm" or "service"
+description = "One line shown by agent-keys providers."
+
+[check]                      # optional: used by agent-keys check
+url = "https://gateway.example.com/v1/models"   # http or https; must not contain the secret
+method = "GET"               # default GET
+headers = { "Authorization" = "Bearer {secret}" }
+expect_status = [200]        # default [200]; redirects are not followed and count as failures
+
+[check.report_headers]       # optional: response headers to show, and to record with check --update
+scopes = "X-OAuth-Scopes"    # recorded as the credential's scopes
+expires = "Example-Token-Expiration"   # first 10 characters recorded as the expiry date
+
+[env]                        # applied to every command, including unknown ones such as scripts
+EXAMPLE_API_KEY = "{secret}"
+
+[tools.codex]                # applied when the command is the codex tool
+env = { SOME_VAR = "{secret}" }
+args = ["-c", 'model_provider="x"']             # inserted right after the program name
+
+[tools.claude]
+args = ["--settings", "{file:settings}"]        # {file:NAME} becomes the path of a private file
+
+[tools.claude.files.settings]
+format = "json"              # "json" (content is a table) or "text" (content is a string)
+[tools.claude.files.settings.content.env]
+ANTHROPIC_CUSTOM_HEADERS = "X-Api-Key: {secret}"
+```
+
+## Placeholders
+
+- `{secret}` is replaced with the secret in `env` values, file contents and check headers. It is rejected in
+  `args` and in `check.url`, because command lines and URLs end up in process lists and logs.
+- `{file:NAME}` is allowed only in `args`. runas writes the file to a fresh directory under the runtime
+  directory (tmpfs, mode `0700`), with mode `0600`, keeps running while the command runs, and deletes the
+  directory when the command exits.
+
+## Tools
+
+The tool is chosen from the command's name:
+
+| Tool | Executables |
+| --- | --- |
+| `codex` | `codex` |
+| `claude` | `claude` |
+| `cursor` | `agent`, `cursor-agent` |
+| `gh` | `gh` |
+| `git` | `git` |
+
+Add your own in `~/.config/agent-keys/config.toml`:
+
+```toml
+[tools]
+mytool = ["mytool", "mytool-beta"]
+```
+
+When the command is a known tool and the provider has no `[tools.<tool>]` table, runas refuses to run it unless
+`--env VAR` names a variable for the secret. This keeps a tool from silently falling back to its own login
+while you believe it uses the credential you named. A provider that should apply its generic `[env]` to a
+known tool declares an empty table for it, for example `[tools.gh]`.
+
+## Testing a provider
+
+```sh
+agent-keys providers                       # does it parse?
+agent-keys check <credential>              # does the check pass?
+runas --dry-run <credential> <tool> ...    # what would be injected, with secrets masked
+```
