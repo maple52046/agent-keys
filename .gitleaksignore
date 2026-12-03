@@ -1,0 +1,2 @@
+# The fake test secret in tests/support.py, as committed before it carried a gitleaks:allow marker.
+8b5a4947e2b939af0cc5348342bfdb39af21b205:tests/support.py:generic-api-key:19
