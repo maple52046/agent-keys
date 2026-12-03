@@ -1,8 +1,13 @@
 # Using credentials on other machines
 
-Your main machine (the hub) holds every credential. Other machines get only what you grant them, in one of two
-ways: an enrolled node keeps encrypted copies and decrypts them itself, while a push target stores nothing and
-receives a credential for the duration of one command.
+Your main machine (the hub) holds every credential. Other machines get only what you grant them, in one of three
+ways:
+
+| Mode | The machine stores | Who starts the work | Needs |
+| --- | --- | --- | --- |
+| Enrolled | encrypted copies, decrypted with its own identity | anyone on the machine | agent-keys and age there |
+| Push (`runas --on`) | nothing | the hub | ssh from the hub to the machine |
+| Broker | nothing | anyone on the machine | agent-keys there, ssh from the machine to the hub |
 
 ## Enrolled nodes
 
@@ -65,6 +70,39 @@ agent-keys var set --node lab-3 my-gateway gateway https://gateway.example.com:5
 ```
 
 `AGENT_KEYS_ALLOW` (or `--allow`) is forwarded, so a delegated agent on the remote machine stays limited.
+
+## Broker: machines that fetch credentials on demand
+
+When an agent runs on another machine (not started from the hub) and that machine can reach the hub over ssh, it
+can ask the hub for a credential each time it needs one. Nothing is stored on the machine, every request is
+logged on the hub, and access is revoked by removing one line.
+
+On the machine, create a key used only for this, and point agent-keys at the hub:
+
+```sh
+ssh-keygen -t ed25519 -N "" -f ~/.ssh/agent-keys-broker
+agent-keys broker use you@hub.example.com --identity ~/.ssh/agent-keys-broker
+```
+
+On the hub, register the machine, grant credentials, and authorize its key with a forced command:
+
+```sh
+agent-keys node add lab-4 --trust broker
+agent-keys node grant lab-4 alice-gateway
+agent-keys broker authorize lab-4 --key lab-4.pub --install
+```
+
+The `authorized_keys` entry runs `agent-keys broker serve --node lab-4` with `restrict` (no shell, pty or
+forwarding), so the key can only send `list` or `get <credential>`, and only granted credentials are answered.
+Provider definitions and the node's variables (`agent-keys var set --node lab-4 ...`) travel with the answer.
+
+Then on the machine `runas alice-gateway claude` works; `agent-keys broker list` shows what is granted. On the hub,
+`agent-keys broker log` shows recent requests. The hub's identity must be usable unattended (`identity.txt`) or
+unlocked.
+
+Anyone who controls the machine's broker key can fetch the granted credentials while the key is authorized, as
+with an enrolled node. The difference is that nothing is stored there, every fetch is logged, and removing the
+`authorized_keys` line revokes access at once.
 
 ## Passphrase identities and unlocking
 
