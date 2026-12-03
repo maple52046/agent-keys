@@ -1,5 +1,7 @@
 import json
 import os
+import subprocess
+import sys
 
 from support import ROOT, SECRET, IsolatedTestCase
 
@@ -12,6 +14,7 @@ args = sys.argv[1:]
 while args and args[0].startswith("-"):
     if args.pop(0) == "-o":
         args.pop(0)
+sys.stdin.read()  # like ssh, forward (here: swallow) whatever stdin it was given
 env = dict(os.environ, SSH_ORIGINAL_COMMAND=" ".join(args[1:]), SSH_CLIENT="192.0.2.7 50000 22")
 for key in ("CONFIG", "DATA", "STATE"):
     env["AGENT_KEYS_%s_DIR" % key] = os.environ["HUB_%s_DIR" % key]
@@ -97,6 +100,18 @@ class BrokerClientTest(IsolatedTestCase):
         self.assertIn("not granted", proc.stderr)
         proc = self.runas("alice-gw", "claude", env={"AGENT_KEYS_ALLOW": "other"})
         self.assertEqual(proc.returncode, 4)
+
+    def test_broker_request_leaves_stdin_to_the_tool(self):
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "bin" / "runas"), "alice-gw", "sh", "-c", "cat; probe"],
+            input="kept for the tool\n",
+            capture_output=True,
+            text=True,
+            env={**os.environ, "AGENT_KEYS_ALLOW_DISK_RUNTIME": "1"},
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(proc.stdout.startswith("kept for the tool"))
 
     def test_list(self):
         code, out, err = self.cli("broker", "list")

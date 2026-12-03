@@ -102,7 +102,9 @@ def _ssh_command(alias: str) -> list[str]:
 
 
 def _request(alias: str, request: str) -> dict:
-    proc = subprocess.run([*_ssh_command(alias), request], capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        [*_ssh_command(alias), request], stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False
+    )
     try:
         document = json.loads(proc.stdout.strip().splitlines()[-1])
     except (json.JSONDecodeError, IndexError):
