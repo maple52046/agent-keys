@@ -1,0 +1,17 @@
+# Secrets must never be committed.
+identity.txt
+identity.age
+*.key
+*.age
+creds/
+.env
+.env.*
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+.ruff_cache/
