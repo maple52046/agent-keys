@@ -72,6 +72,7 @@ A corporate gateway needs a provider file first; copy
 | `runas --on <host> [--tmux <name>] ...` | Run it on another machine over ssh; that machine stores nothing. |
 | `runas --via <host> ...`, `runas --on <host> --proxy ...` | Send the tool's traffic through another machine. |
 | `agent-keys proxy serve` | The loopback CONNECT proxy those two use. |
+| `agent-keys skill install/status` | Install the agent skill that teaches agents to use runas. |
 | `agent-keys init` | Create the identity and the store. |
 | `agent-keys add` / `import` | Store a credential (secret read from a prompt, stdin, or a file). |
 | `agent-keys list` / `show` | Show metadata only: provider, owner, purpose, scopes, expiry, last use. |
@@ -105,6 +106,24 @@ Run any command with `--help` for details.
   Claude exits.
 - `AGENT_KEYS_ALLOW=a,b` limits which credentials a process tree can decrypt; `runas --allow` narrows it for
   the command it starts and can never widen it.
+
+## Agent skill
+
+agent-keys ships [`use-agent-keys`](src/agent_keys/skills/use-agent-keys/SKILL.md), a skill in the
+[Agent Skills](https://agentskills.io) format that teaches Codex, Claude Code, Cursor and other agents to run tools
+with `runas`, turn key file paths into stored credentials, and brief delegated agents with credential names
+instead of keys. It is versioned with the CLI, so it always describes the commands you have installed.
+
+```sh
+agent-keys skill install --user                       # every project on this machine
+agent-keys skill install --project ~/src/my-app       # then commit .agents/skills and .claude/skills
+agent-keys skill install --project ~/src/x --layout skills   # projects that generate their own adapters
+agent-keys skill status --user                        # are the installed copies current?
+```
+
+`--user` writes `~/.agents/skills` (read by Cursor and Codex) and `~/.claude/skills` (Claude Code). The default
+project layout puts the skill in `.agents/skills/` and a Claude Code adapter in `.claude/skills/`. Installed copies
+are plain files: run `install` again after upgrading agent-keys (`--force` replaces copies that differ).
 
 ## Security model
 
