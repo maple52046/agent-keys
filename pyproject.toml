@@ -29,7 +29,7 @@ runas = "agent_keys.runas:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-agent_keys = ["providers/*.toml"]
+agent_keys = ["providers/*.toml", "skills/*/SKILL.md"]
 
 [tool.ruff]
 line-length = 120

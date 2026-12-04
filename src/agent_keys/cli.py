@@ -11,7 +11,7 @@ import sys
 import urllib.parse
 from pathlib import Path
 
-from . import __version__, broker, config, defaults, identity, nodes, paths, providers, proxy, store, tools
+from . import __version__, broker, config, defaults, identity, nodes, paths, providers, proxy, skill, store, tools
 from .errors import AgentKeysError, UsageError
 from .fsutil import memory_fs_type
 
@@ -609,6 +609,27 @@ def cmd_broker_log(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_skill_install(args: argparse.Namespace) -> int:
+    planned = skill.targets(args.user, args.project, args.layout)
+    for target, result in skill.install(planned, args.force):
+        print(f"{result:16} {target.path}  ({target.label})")
+    if not args.user and args.layout == "skills":
+        print("generate the project's adapters with its own tooling, then commit the skill")
+    return 0
+
+
+def cmd_skill_status(args: argparse.Namespace) -> int:
+    states = [(t, skill.status(t)) for t in skill.targets(args.user, args.project, args.layout)]
+    for target, state in states:
+        print(f"{state:8} {target.path}  ({target.label})")
+    return 0 if all(state == "current" for _, state in states) else 1
+
+
+def cmd_skill_path(_args: argparse.Namespace) -> int:
+    print(skill.BUNDLED)
+    return 0
+
+
 def cmd_proxy_serve(args: argparse.Namespace) -> int:
     return proxy.serve(args.port, args.allow or proxy.DEFAULT_ALLOW)
 
@@ -833,6 +854,28 @@ def build_parser() -> argparse.ArgumentParser:
     q = bsub.add_parser("log", help="on the hub: show recent broker requests")
     q.add_argument("-n", "--lines", type=int, default=20)
     q.set_defaults(func=cmd_broker_log)
+
+    p = sub.add_parser("skill", help=f"the {skill.SKILL_NAME} agent skill that teaches agents to use runas")
+    ksub = p.add_subparsers(dest="skill_command", metavar="<action>", required=True)
+    for action, func, text in (
+        ("install", cmd_skill_install, "install or update the skill"),
+        ("status", cmd_skill_status, "show whether installed copies match this version"),
+    ):
+        q = ksub.add_parser(action, help=text)
+        where = q.add_mutually_exclusive_group(required=True)
+        where.add_argument("--user", action="store_true", help="~/.agents/skills (Cursor, Codex) and ~/.claude/skills")
+        where.add_argument("--project", metavar="DIR", help="a project checkout")
+        q.add_argument(
+            "--layout",
+            choices=skill.LAYOUTS,
+            default="agents",
+            help="agents: .agents/skills plus a Claude Code adapter (default); skills: only skills/<name>/",
+        )
+        if action == "install":
+            q.add_argument("--force", action="store_true", help="replace copies that differ")
+        q.set_defaults(func=func)
+    q = ksub.add_parser("path", help="print where the bundled skill lives")
+    q.set_defaults(func=cmd_skill_path)
 
     p = sub.add_parser("proxy", help="a loopback CONNECT proxy that other machines reach through ssh (runas --via)")
     psub = p.add_subparsers(dest="proxy_command", metavar="<action>", required=True)
