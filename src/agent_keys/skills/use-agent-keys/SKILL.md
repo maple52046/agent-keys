@@ -99,6 +99,10 @@ nothing else; a child can narrow the list but never widen it. To make a delegate
 
 ## Gotchas
 
+- `gh auth status` prints most of a GitHub token in its output; pipe it through `grep -i 'logged in'` to see only the
+  account.
+- To run a whole skill as one credential, use the `run-as` skill instead of prefixing each command by hand.
+
 - `runas` reads its first argument as a credential only when a credential of that name exists; otherwise it is
   the command.
 - Claude Code lets `~/.claude/settings.json` override environment variables. runas passes a private

@@ -1,10 +1,10 @@
-"""Install the bundled agent skill, use-agent-keys, into a project or into the user's skill directories.
+"""Install the bundled agent skills (use-agent-keys, run-as) into a project or into the user's skill directories.
 
-The skill ships with the package so it always matches the installed CLI. Installation copies files (no symlinks),
+The skills ship with the package so they always match the installed CLI. Installation copies files (no symlinks),
 so re-run it after upgrading agent-keys; `status` tells whether an installed copy is current.
 
 Where the tools look (user level): Cursor and Codex read ~/.agents/skills, Claude Code reads ~/.claude/skills.
-Project layout "agents" puts the skill in .agents/skills (Cursor, Codex, Gemini CLI, Antigravity) plus a Claude Code
+Project layout "agents" puts each skill in .agents/skills (Cursor, Codex, Gemini CLI, Antigravity) plus a Claude Code
 adapter in .claude/skills; layout "skills" writes only skills/<name>/ for projects that generate adapters themselves.
 """
 
@@ -13,8 +13,7 @@ from pathlib import Path
 
 from .errors import AgentKeysError, UsageError
 
-SKILL_NAME = "use-agent-keys"
-BUNDLED = Path(__file__).parent / "skills" / SKILL_NAME
+BUNDLED_ROOT = Path(__file__).parent / "skills"
 LAYOUTS = ("agents", "skills")
 
 
@@ -25,40 +24,57 @@ class Target:
     label: str
 
 
-def bundled() -> bytes:
-    return (BUNDLED / "SKILL.md").read_bytes()
+def names() -> list[str]:
+    return sorted(p.name for p in BUNDLED_ROOT.iterdir() if (p / "SKILL.md").is_file())
+
+
+def bundled(name: str) -> bytes:
+    return (BUNDLED_ROOT / name / "SKILL.md").read_bytes()
 
 
 def _frontmatter(text: str) -> str:
     lines = text.splitlines(keepends=True)
     if not lines or lines[0].strip() != "---":
-        raise AgentKeysError("the bundled skill has no frontmatter")
+        raise AgentKeysError("a bundled skill has no frontmatter")
     for index, line in enumerate(lines[1:], start=1):
         if line.strip() == "---":
             return "".join(lines[: index + 1])
-    raise AgentKeysError("the bundled skill's frontmatter is not closed")
+    raise AgentKeysError("a bundled skill's frontmatter is not closed")
 
 
-def claude_adapter(canonical_link: str) -> bytes:
+def claude_adapter(name: str, canonical_link: str) -> bytes:
     """A Claude Code wrapper: the same frontmatter, and a body that points at the canonical copy."""
     shown = canonical_link
     while shown.startswith("../"):
         shown = shown[3:]
     body = (
-        f"\n# {SKILL_NAME}\n\n"
+        f"\n# {name}\n\n"
         f"Claude Code adapter for [`{shown}`]({canonical_link}).\n"
         "Read that file and follow it; this adapter carries discovery metadata only.\n"
     )
-    return (_frontmatter(bundled().decode()) + body).encode()
+    return (_frontmatter(bundled(name).decode()) + body).encode()
 
 
-def targets(user: bool, project: str | None, layout: str = "agents") -> list[Target]:
-    skill = bundled()
+def _select(wanted: list[str] | None) -> list[str]:
+    available = names()
+    if not wanted:
+        return available
+    if unknown := sorted(set(wanted) - set(available)):
+        raise UsageError(f"unknown skill {', '.join(unknown)}; bundled: {', '.join(available)}")
+    return sorted(set(wanted))
+
+
+def targets(user: bool, project: str | None, layout: str = "agents", wanted: list[str] | None = None) -> list[Target]:
+    selected = _select(wanted)
     if user:
         home = Path.home()
         return [
-            Target(home / ".agents" / "skills" / SKILL_NAME / "SKILL.md", skill, "Cursor and Codex"),
-            Target(home / ".claude" / "skills" / SKILL_NAME / "SKILL.md", skill, "Claude Code"),
+            target
+            for name in selected
+            for target in (
+                Target(home / ".agents" / "skills" / name / "SKILL.md", bundled(name), "Cursor and Codex"),
+                Target(home / ".claude" / "skills" / name / "SKILL.md", bundled(name), "Claude Code"),
+            )
         ]
     if not project:
         raise UsageError("choose --user or --project DIR")
@@ -67,19 +83,25 @@ def targets(user: bool, project: str | None, layout: str = "agents") -> list[Tar
         raise UsageError(f"{root} is not a directory")
     if layout not in LAYOUTS:
         raise UsageError(f"layout must be one of {', '.join(LAYOUTS)}")
-    if layout == "skills":
-        return [Target(root / "skills" / SKILL_NAME / "SKILL.md", skill, "canonical copy; generate adapters")]
-    agents_dir = root / ".agents" / "skills" / SKILL_NAME
-    if agents_dir.is_symlink():
-        raise UsageError(f"{agents_dir} is a symlink (adapters generated from skills/); use --layout skills")
-    return [
-        Target(agents_dir / "SKILL.md", skill, "Cursor, Codex, Gemini CLI, Antigravity"),
-        Target(
-            root / ".claude" / "skills" / SKILL_NAME / "SKILL.md",
-            claude_adapter(f"../../../.agents/skills/{SKILL_NAME}/SKILL.md"),
-            "Claude Code adapter",
-        ),
-    ]
+    planned = []
+    for name in selected:
+        if layout == "skills":
+            planned.append(
+                Target(root / "skills" / name / "SKILL.md", bundled(name), "canonical copy; generate adapters")
+            )
+            continue
+        agents_dir = root / ".agents" / "skills" / name
+        if agents_dir.is_symlink():
+            raise UsageError(f"{agents_dir} is a symlink (adapters generated from skills/); use --layout skills")
+        planned.append(Target(agents_dir / "SKILL.md", bundled(name), "Cursor, Codex, Gemini CLI, Antigravity"))
+        planned.append(
+            Target(
+                root / ".claude" / "skills" / name / "SKILL.md",
+                claude_adapter(name, f"../../../.agents/skills/{name}/SKILL.md"),
+                "Claude Code adapter",
+            )
+        )
+    return planned
 
 
 def status(target: Target) -> str:

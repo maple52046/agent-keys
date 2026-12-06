@@ -12,7 +12,22 @@ import sys
 import urllib.parse
 from pathlib import Path
 
-from . import __version__, broker, config, defaults, identity, mint, nodes, paths, providers, proxy, skill, store, tools
+from . import (
+    __version__,
+    broker,
+    config,
+    defaults,
+    identity,
+    mint,
+    nodes,
+    paths,
+    providers,
+    proxy,
+    session,
+    skill,
+    store,
+    tools,
+)
 from .errors import AgentKeysError, UsageError
 from .fsutil import memory_fs_type
 
@@ -500,35 +515,11 @@ def cmd_default_unset(args: argparse.Namespace) -> int:
     return 0
 
 
-def _runas_path() -> str:
-    candidates = [Path(sys.argv[0]).resolve().parent / "runas", Path(__file__).resolve().parents[2] / "bin" / "runas"]
-    found = next((str(c) for c in candidates if c.is_file()), None) or shutil.which("runas")
-    if not found:
-        raise AgentKeysError("cannot find the runas executable; install agent-keys with install.sh")
-    if "'" in found:
-        raise AgentKeysError(f"the path of runas contains a quote: {found}")
-    return found
-
-
 def cmd_shim_install(args: argparse.Namespace) -> int:
     cfg = config.load()
     directory = Path(args.dir).expanduser() if args.dir else defaults.default_shim_dir()
-    paths.ensure_private_dir(directory)
-    table = tools.table(cfg)
-    wanted = args.tools or ["codex", "claude", "cursor"]
-    runas = _runas_path()
-    for tool in wanted:
-        if tool not in table:
-            raise UsageError(f"unknown tool {tool!r}")
-        for executable in table[tool]:
-            shim = directory / executable
-            if shim.exists() and not defaults.is_shim(str(shim)):
-                raise AgentKeysError(f"{shim} exists and is not an agent-keys shim")
-            shim.write_text(defaults.shim_script(runas, executable))
-            shim.chmod(0o755)
-            print(f"installed {shim}")
-    cfg.shim_dir = str(directory)
-    config.save(cfg)
+    for shim in defaults.install_shims(cfg, directory, args.tools or ["codex", "claude", "cursor"]):
+        print(f"installed {shim}")
     on_path = any(os.path.realpath(p) == os.path.realpath(directory) for p in os.environ.get("PATH", "").split(":"))
     if not on_path:
         print(f'activate the shims by putting this first in PATH (shell profile): export PATH="{directory}:$PATH"')
@@ -665,23 +656,37 @@ def cmd_broker_log(args: argparse.Namespace) -> int:
 
 
 def cmd_skill_install(args: argparse.Namespace) -> int:
-    planned = skill.targets(args.user, args.project, args.layout)
+    planned = skill.targets(args.user, args.project, args.layout, args.skills)
     for target, result in skill.install(planned, args.force):
         print(f"{result:16} {target.path}  ({target.label})")
     if not args.user and args.layout == "skills":
-        print("generate the project's adapters with its own tooling, then commit the skill")
+        print("generate the project's adapters with its own tooling, then commit the skills")
     return 0
 
 
 def cmd_skill_status(args: argparse.Namespace) -> int:
-    states = [(t, skill.status(t)) for t in skill.targets(args.user, args.project, args.layout)]
+    states = [(t, skill.status(t)) for t in skill.targets(args.user, args.project, args.layout, args.skills)]
     for target, state in states:
         print(f"{state:8} {target.path}  ({target.label})")
     return 0 if all(state == "current" for _, state in states) else 1
 
 
 def cmd_skill_path(_args: argparse.Namespace) -> int:
-    print(skill.BUNDLED)
+    for name in skill.names():
+        print(skill.BUNDLED_ROOT / name)
+    return 0
+
+
+def cmd_shell(args: argparse.Namespace) -> int:
+    if args.status:
+        print(session.describe())
+        return 0
+    if args.off:
+        print(session.deactivate_script(), end="")
+        return 0
+    if not args.name:
+        raise UsageError("name a credential, or pass --off or --status")
+    print(session.activate_script(args.name), end="")
     return 0
 
 
@@ -911,10 +916,10 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("-n", "--lines", type=int, default=20)
     q.set_defaults(func=cmd_broker_log)
 
-    p = sub.add_parser("skill", help=f"the {skill.SKILL_NAME} agent skill that teaches agents to use runas")
+    p = sub.add_parser("skill", help=f"the bundled agent skills ({', '.join(skill.names())})")
     ksub = p.add_subparsers(dest="skill_command", metavar="<action>", required=True)
     for action, func, text in (
-        ("install", cmd_skill_install, "install or update the skill"),
+        ("install", cmd_skill_install, "install or update the skills"),
         ("status", cmd_skill_status, "show whether installed copies match this version"),
     ):
         q = ksub.add_parser(action, help=text)
@@ -927,11 +932,21 @@ def build_parser() -> argparse.ArgumentParser:
             default="agents",
             help="agents: .agents/skills plus a Claude Code adapter (default); skills: only skills/<name>/",
         )
+        q.add_argument("--skill", action="append", dest="skills", metavar="NAME", help="only this skill (repeatable)")
         if action == "install":
             q.add_argument("--force", action="store_true", help="replace copies that differ")
         q.set_defaults(func=func)
-    q = ksub.add_parser("path", help="print where the bundled skill lives")
+    q = ksub.add_parser("path", help="print where the bundled skills live")
     q.set_defaults(func=cmd_skill_path)
+
+    p = sub.add_parser(
+        "shell",
+        help='make plain gh, git, agent, ... in this shell use one credential: eval "$(agent-keys shell NAME)"',
+    )
+    p.add_argument("name", nargs="?", help="the credential for this shell session")
+    p.add_argument("--off", action="store_true", help="print shell code that ends the session")
+    p.add_argument("--status", action="store_true", help="show the active session and what each tool resolves to")
+    p.set_defaults(func=cmd_shell)
 
     p = sub.add_parser("proxy", help="a loopback CONNECT proxy that other machines reach through ssh (runas --via)")
     psub = p.add_subparsers(dest="proxy_command", metavar="<action>", required=True)
