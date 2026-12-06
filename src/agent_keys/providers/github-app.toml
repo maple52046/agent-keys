@@ -1,0 +1,36 @@
+name = "github-app"
+kind = "service"
+description = "GitHub App installation: runas exchanges the app's private key for a one-hour installation token."
+
+# The stored secret is the app's private key (PEM). Tools never see it: {secret} below is the installation token
+# that runas mints from it for each run (cached on tmpfs until shortly before it expires).
+secret_format = "multiline"
+required_params = ["app_id", "installation_id"]
+
+[vars]
+api = "https://api.github.com"
+
+[mint]
+type = "github-app-installation-token"
+api = "{var:api}"
+
+[check]
+url = "{var:api}/installation/repositories?per_page=1"
+headers = { "Authorization" = "Bearer {secret}", "Accept" = "application/vnd.github+json", "User-Agent" = "agent-keys" }
+expect_status = [200]
+
+[check.report_json]
+repositories = "total_count"
+
+[env]
+GH_TOKEN = "{secret}"
+GITHUB_TOKEN = "{secret}"
+
+[tools.gh]
+
+# git over HTTPS as the app's bot: a credential helper reads the installation token from GH_TOKEN.
+[tools.git]
+args = [
+  "-c", "credential.helper=",
+  "-c", 'credential.helper=!f() { test "$1" = get || exit 0; echo username=x-access-token; echo "password=$GH_TOKEN"; }; f',
+]

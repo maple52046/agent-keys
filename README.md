@@ -156,7 +156,8 @@ No root access and no Python packages are required, so the same checkout works o
 ## Status
 
 Early development (0.1). Implemented: the encrypted store and metadata, `runas` with adapters for Codex, Claude
-Code, Cursor CLI, gh and git, providers for Cursor, GitHub and custom gateways, enrolled nodes with passphrase
+Code, Cursor CLI, gh and git, providers for Cursor, GitHub tokens, GitHub Apps (short-lived installation tokens
+minted per run) and custom gateways, enrolled nodes with passphrase
 unlock, defaults and shims, remote runs (`--on`), the broker, the proxy (`--via`, `--proxy`), guided token
 creation and audits. Interfaces may still change before 1.0.
 

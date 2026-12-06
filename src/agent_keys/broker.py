@@ -126,7 +126,8 @@ def fetch(alias: str, name: str) -> tuple[store.Meta, providers.Provider, dict[s
         provider = local
     else:
         provider = providers.parse_text(spec["text"], Path(f"broker:{alias}") / f"{spec['name']}.toml")
-    secret = store.normalize_secret(document["secret"].encode()).decode()
+    raw = document["secret"].encode()
+    secret = store.normalize_secret(raw, multiline=b"\n" in raw.strip()).decode()
     return meta, provider, dict(document.get("vars", {})), secret
 
 

@@ -30,6 +30,27 @@ runas ci-read ./scripts/release.sh           # scripts get GH_TOKEN and GITHUB_T
 The token never appears on the command line. Do not run `gh auth login` with it: that stores the token in plain
 text in `~/.config/gh/hosts.yml`.
 
+## GitHub App (bot identity)
+
+A GitHub App acts as its own bot account. Store its private key once; each run gets a fresh installation token:
+
+```sh
+agent-keys import ~/Downloads/my-app.private-key.pem --name team-bot --provider github-app \
+  --param app_id=<APP_ID> --param installation_id=<INSTALLATION_ID> --purpose "PM bot for <owner>"
+agent-keys check team-bot            # mints a token and lists the installation's repositories
+runas team-bot gh issue list -R <owner>/<repo>
+runas team-bot git push              # pushes as the app's bot over HTTPS
+```
+
+runas signs a JWT with `openssl` (the key goes in on stdin), exchanges it for an installation token that is valid
+for about an hour, and passes only that token to the command as `GH_TOKEN` and `GITHUB_TOKEN`. Tokens are cached on
+tmpfs until five minutes before they expire; `agent-keys check <name> --refresh` mints a new one, for example
+after the app's permissions changed. `runas --on <host>` sends the minted token, not the key.
+
+The installation ID is on the app's installation page (`https://github.com/settings/installations/<id>`, or the
+organisation's equivalent). For GitHub Enterprise Server, override the API URL: `agent-keys var set github-app api
+https://<host>/api/v3`.
+
 ## Keeping track
 
 ```sh

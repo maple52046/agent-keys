@@ -25,6 +25,8 @@ VAR_REF = re.compile(r"\{var:([a-z0-9_-]+)\}")
 VAR_NAME = re.compile(r"^[a-z0-9_-]+$")
 KINDS = ("llm", "service")
 FILE_FORMATS = ("json", "text")
+SECRET_FORMATS = ("line", "multiline")
+MINT_TYPES = ("github-app-installation-token",)
 BUILTIN_DIR = Path(__file__).parent / "providers"
 
 
@@ -52,10 +54,17 @@ class Provider:
     check: dict = field(default_factory=dict)
     vars: dict[str, str] = field(default_factory=dict)
     new: dict = field(default_factory=dict)
+    secret_format: str = "line"  # noqa: S105 - a format name, not a credential
+    mint: dict = field(default_factory=dict)
+    required_params: list[str] = field(default_factory=list)
 
     @property
     def builtin(self) -> bool:
         return self.source.parent == BUILTIN_DIR
+
+    @property
+    def multiline_secret(self) -> bool:
+        return self.secret_format == "multiline"  # noqa: S105
 
 
 @dataclass
@@ -136,7 +145,7 @@ def parse_text(text: str, path: Path) -> Provider:
     declared = _strings(raw.get("vars", {}), f"{where}: vars")
     for var_name, value in declared.items():
         validate_var_value(name, var_name, value)
-    templates = [raw.get("env", {}), raw.get("tools", {}), check]
+    templates = [raw.get("env", {}), raw.get("tools", {}), check, raw.get("mint", {})]
     referenced = {ref for text in _all_strings(templates) for ref in VAR_REF.findall(text)}
     if missing := sorted(referenced - set(declared)):
         raise AgentKeysError(f"{where}: undefined variables {', '.join(missing)}; declare them in [vars]")
@@ -144,6 +153,17 @@ def parse_text(text: str, path: Path) -> Provider:
     for key in ("url", "revoke_url", "fine_grained_url", "fine_grained_revoke_url"):
         if new.get(key) and not str(new[key]).startswith("https://"):
             raise AgentKeysError(f"{where}: new.{key} must be an https URL")
+    secret_format = raw.get("secret_format", SECRET_FORMATS[0])
+    if secret_format not in SECRET_FORMATS:
+        raise AgentKeysError(f"{where}: secret_format must be one of {', '.join(SECRET_FORMATS)}")
+    mint = raw.get("mint", {})
+    if mint and mint.get("type") not in MINT_TYPES:
+        raise AgentKeysError(f"{where}: mint.type must be one of {', '.join(MINT_TYPES)}")
+    if secret_format == SECRET_FORMATS[1] and not mint:
+        raise AgentKeysError(f"{where}: a multiline secret is only allowed with [mint], which never injects it raw")
+    required_params = raw.get("required_params", [])
+    if not isinstance(required_params, list) or not all(isinstance(p, str) for p in required_params):
+        raise AgentKeysError(f"{where}: required_params must be a list of strings")
     return Provider(
         name=name,
         kind=kind,
@@ -154,6 +174,9 @@ def parse_text(text: str, path: Path) -> Provider:
         check=check,
         vars=declared,
         new=new,
+        secret_format=secret_format,
+        mint=mint,
+        required_params=required_params,
     )
 
 
