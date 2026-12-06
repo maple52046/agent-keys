@@ -36,6 +36,13 @@ broad_scopes = ["admin"]     # scopes agent-keys audit flags as broad
 [env]                        # applied to every command, including unknown ones such as scripts
 EXAMPLE_API_KEY = "{secret}"
 
+secret_format = "line"       # "line" (default) or "multiline" (such as a PEM key; requires [mint])
+required_params = []         # non-secret settings each credential must carry: agent-keys add --param KEY=VALUE
+
+[mint]                       # optional: turn the stored secret into a short-lived one for each run
+type = "github-app-installation-token"   # the only type so far; reads params app_id and installation_id
+api = "{var:api}"            # with [mint], {secret} everywhere below means the minted value, not the stored one
+
 [vars]                       # optional defaults for {var:NAME}; override per machine with agent-keys var set
 gateway = "https://gateway.example.com"
 

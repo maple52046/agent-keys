@@ -6,12 +6,13 @@ import datetime as dt
 import getpass
 import json
 import os
+import re
 import shutil
 import sys
 import urllib.parse
 from pathlib import Path
 
-from . import __version__, broker, config, defaults, identity, nodes, paths, providers, proxy, skill, store, tools
+from . import __version__, broker, config, defaults, identity, mint, nodes, paths, providers, proxy, skill, store, tools
 from .errors import AgentKeysError, UsageError
 from .fsutil import memory_fs_type
 
@@ -26,7 +27,7 @@ def _confirm(prompt: str, assume_yes: bool) -> None:
         raise AgentKeysError("cancelled")
 
 
-def _read_secret_input(name: str, from_file: str | None) -> bytes:
+def _read_secret_input(name: str, from_file: str | None, multiline: bool = False) -> bytes:
     if from_file:
         path = Path(from_file)
         try:
@@ -34,6 +35,8 @@ def _read_secret_input(name: str, from_file: str | None) -> bytes:
         except OSError as exc:
             raise AgentKeysError(f"{path}: {exc.strerror}") from None
     if sys.stdin.isatty():
+        if multiline:
+            raise UsageError("this provider stores a multi-line secret; pass --from-file or pipe it on stdin")
         return getpass.getpass(f"secret for {name} (input hidden): ").encode()
     return sys.stdin.buffer.read()
 
@@ -47,6 +50,10 @@ def _meta_args(p: argparse.ArgumentParser, provider_required: bool) -> None:
     p.add_argument("--source", help="where it was created (URL or note)")
     p.add_argument("--revoke-url", help="where to revoke it")
     p.add_argument("--notes", help="free-form notes (no secrets)")
+    p.add_argument(
+        "--param", action="append", dest="params", metavar="KEY=VALUE",
+        help="a non-secret setting the provider needs, such as app_id=123 (repeatable; KEY= removes it)",
+    )  # fmt: skip
 
 
 def _apply_meta(meta: store.Meta, args: argparse.Namespace) -> None:
@@ -58,6 +65,20 @@ def _apply_meta(meta: store.Meta, args: argparse.Namespace) -> None:
         meta.scopes = [s for s in args.scopes if s]
     if getattr(args, "expires", None) is not None:
         meta.expires = store.validate_date(args.expires)
+    for item in getattr(args, "params", None) or []:
+        key, sep, value = item.partition("=")
+        if not sep or not re.fullmatch(r"[a-z0-9_-]+", key):
+            raise UsageError(f"invalid --param {item!r}: use KEY=VALUE with a lowercase key")
+        if value:
+            meta.params[key] = value
+        else:
+            meta.params.pop(key, None)
+
+
+def _check_params(meta: store.Meta, provider: providers.Provider) -> None:
+    if missing := [p for p in provider.required_params if not meta.params.get(p)]:
+        hint = " ".join(f"--param {p}=<value>" for p in missing)
+        raise UsageError(f"provider {provider.name} needs {', '.join(missing)}; add {hint}")
 
 
 def cmd_init(args: argparse.Namespace) -> int:
@@ -83,30 +104,34 @@ def cmd_identity_backup(args: argparse.Namespace) -> int:
     return 0
 
 
-def _store_new(args: argparse.Namespace, secret: bytes) -> store.Meta:
+def _new_meta(args: argparse.Namespace) -> tuple[store.Meta, providers.Provider]:
+    """Validate everything about a new credential before its secret is read."""
     store.validate_name(args.name)
-    providers.get(args.provider)
+    provider = providers.get(args.provider)
     if store.exists(args.name) and not args.force:
         raise AgentKeysError(f"credential {args.name!r} exists; pass --force to replace it")
-    meta = store.Meta(name=args.name, provider=args.provider)
+    meta = store.Meta(name=args.name, provider=provider.name)
     _apply_meta(meta, args)
-    store.put(meta, secret, config.load())
+    _check_params(meta, provider)
+    return meta, provider
+
+
+def _store_new(meta: store.Meta, provider: providers.Provider, secret: bytes) -> store.Meta:
+    store.put(meta, secret, config.load(), multiline=provider.multiline_secret)
     return meta
 
 
 def cmd_add(args: argparse.Namespace) -> int:
-    store.validate_name(args.name)
-    providers.get(args.provider)
-    if store.exists(args.name) and not args.force:
-        raise AgentKeysError(f"credential {args.name!r} exists; pass --force to replace it")
-    meta = _store_new(args, _read_secret_input(args.name, args.from_file))
+    meta, provider = _new_meta(args)
+    _store_new(meta, provider, _read_secret_input(args.name, args.from_file, provider.multiline_secret))
     print(f"stored {meta.name} (provider {meta.provider}, encrypted to: {', '.join(meta.recipients)})")
     return 0
 
 
 def cmd_import(args: argparse.Namespace) -> int:
     path = Path(args.path)
-    meta = _store_new(args, _read_secret_input(args.name, str(path)))
+    meta, provider = _new_meta(args)
+    _store_new(meta, provider, _read_secret_input(args.name, str(path)))
     print(f"stored {meta.name} (provider {meta.provider}, encrypted to: {', '.join(meta.recipients)})")
     if args.delete:
         path.unlink()
@@ -170,6 +195,8 @@ def cmd_show(args: argparse.Namespace) -> int:
     meta = store.load_meta(args.name)
     row = _row(meta, store.last_used())
     row.update(created=meta.created, source=meta.source, revoke_url=meta.revoke_url, notes=meta.notes)
+    if meta.params:
+        row["params"] = [f"{k}={v}" for k, v in sorted(meta.params.items())]
     if meta.synced_from:
         row["synced_from"] = meta.synced_from
     if args.json:
@@ -203,7 +230,13 @@ def cmd_check(args: argparse.Namespace) -> int:
         meta = store.load_meta(name)
         provider = providers.get(meta.provider)
         values = providers.variables(provider, cfg.provider_vars)
-        result = providers.run_check(provider, store.read_secret(name, ident), values)
+        try:
+            secret = _check_secret(meta, provider, store.read_secret(name, ident), values, args.refresh, report=True)
+        except AgentKeysError as exc:
+            print(f"{name}: FAILED ({exc})")
+            failed += 1
+            continue
+        result = providers.run_check(provider, secret, values)
         if result.ok is None:
             print(f"{name}: skipped ({result.detail})")
             continue
@@ -216,6 +249,23 @@ def cmd_check(args: argparse.Namespace) -> int:
             _apply_report(meta, result.report)
             store.save_meta(meta)
     return 1 if failed else 0
+
+
+def _check_secret(
+    meta: store.Meta,
+    provider: providers.Provider,
+    secret: str,
+    values: dict[str, str],
+    refresh: bool = False,
+    report: bool = False,
+) -> str:
+    """The value a provider check sends: for minting providers a fresh short-lived token, never the stored key."""
+    if not provider.mint:
+        return secret
+    minted = mint.mint(meta, provider, secret, values, refresh=refresh)
+    if report:
+        print(f"{meta.name}: token valid until {_local_time(minted.expires_at) or 'unknown'}")
+    return minted.secret
 
 
 def _apply_report(meta: store.Meta, report: dict[str, str]) -> None:
@@ -303,8 +353,13 @@ def cmd_audit(args: argparse.Namespace) -> int:
     for meta in store.all_meta():
         findings = _audit_findings(meta, used, known, args.unused_days)
         if args.check and meta.provider in known:
-            values = providers.variables(known[meta.provider], cfg.provider_vars)
-            result = providers.run_check(known[meta.provider], store.read_secret(meta.name, ident), values)
+            provider = known[meta.provider]
+            values = providers.variables(provider, cfg.provider_vars)
+            try:
+                secret = _check_secret(meta, provider, store.read_secret(meta.name, ident), values)
+                result = providers.run_check(provider, secret, values)
+            except AgentKeysError as exc:
+                result = providers.CheckResult(False, detail=str(exc))
             if result.ok is False:
                 findings.insert(0, f"check FAILED ({result.status or result.detail})")
         if findings:
@@ -754,6 +809,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("names", nargs="*")
     p.add_argument("--all", action="store_true")
     p.add_argument("--update", action="store_true", help="record reported scopes and expiry in the metadata")
+    p.add_argument("--refresh", action="store_true", help="mint a new token instead of using a cached one")
     p.set_defaults(func=cmd_check)
 
     p = sub.add_parser("new", help="create a token at its provider (guided), then verify and store it")

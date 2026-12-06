@@ -30,6 +30,7 @@ class Meta:
     notes: str = ""
     recipients: list[str] = field(default_factory=list)
     synced_from: str = ""
+    params: dict[str, str] = field(default_factory=dict)
 
     def to_toml(self) -> dict:
         data = asdict(self)
@@ -41,6 +42,7 @@ class Meta:
         values = {k: v for k, v in data.items() if k in known}
         values["scopes"] = [str(s) for s in values.get("scopes", [])]
         values["recipients"] = [str(s) for s in values.get("recipients", [])]
+        values["params"] = {str(k): str(v) for k, v in values.get("params", {}).items()}
         return cls(**values)
 
     def expiry_status(self, today: dt.date | None = None, warn_days: int = 14) -> str:
@@ -74,12 +76,18 @@ def validate_date(value: str) -> str:
     return value
 
 
-def normalize_secret(raw: bytes) -> bytes:
-    secret = raw.strip(b"\r\n\t ")
+def normalize_secret(raw: bytes, multiline: bool = False) -> bytes:
+    """Validate a secret. Single-line secrets lose surrounding whitespace; multi-line ones (a PEM private key, for
+    providers that declare secret_format = "multiline") keep their lines and end with one newline."""
+    secret = raw.replace(b"\r\n", b"\n").strip(b"\n\t ")
     if not secret:
         raise UsageError("the secret is empty")
-    if b"\x00" in secret or b"\n" in secret or b"\r" in secret:
-        raise UsageError("the secret must be a single line without NUL bytes")
+    if b"\x00" in secret or b"\r" in secret:
+        raise UsageError("the secret must not contain NUL or carriage-return bytes")
+    if b"\n" in secret:
+        if not multiline:
+            raise UsageError("the secret must be a single line for this provider")
+        secret += b"\n"
     try:
         secret.decode("utf-8")
     except UnicodeDecodeError:
@@ -132,9 +140,9 @@ def recipients_for(name: str, cfg: Config) -> dict[str, str]:
     return result
 
 
-def put(meta: Meta, secret: bytes, cfg: Config) -> None:
+def put(meta: Meta, secret: bytes, cfg: Config, multiline: bool = False) -> None:
     validate_name(meta.name)
-    secret = normalize_secret(secret)
+    secret = normalize_secret(secret, multiline)
     recipients = recipients_for(meta.name, cfg)
     meta.recipients = sorted(recipients)
     meta.created = meta.created or dt.date.today().isoformat()
@@ -146,14 +154,15 @@ def read_secret(name: str, ident: bytes | None = None) -> str:
     policy.check(name)
     load_meta(name)
     ident = ident if ident is not None else identity.load()
-    return normalize_secret(ageutil.decrypt(secret_path(name), ident)).decode()
+    raw = ageutil.decrypt(secret_path(name), ident)
+    return normalize_secret(raw, multiline=b"\n" in raw.strip()).decode()
 
 
 def reencrypt(name: str, cfg: Config, ident: bytes) -> list[str]:
     """Encrypt a credential again for its current recipients; returns the recipient labels."""
     meta = load_meta(name)
     secret = read_secret(name, ident).encode()
-    put(meta, secret, cfg)
+    put(meta, secret, cfg, multiline=b"\n" in secret.strip())
     return meta.recipients
 
 

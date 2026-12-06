@@ -14,6 +14,7 @@ from . import (
     defaults,
     fsutil,
     launch,
+    mint,
     paths,
     policy,
     providers,
@@ -160,27 +161,40 @@ def _names_credential(word: str) -> bool:
     return bool(config.load().broker.get("ssh"))
 
 
-def obtain(name: str, cfg: config.Config) -> tuple[providers.Provider, dict[str, dict[str, str]], str]:
-    """The provider, variable overrides and secret of a credential, from the local store or the broker."""
+def obtain(name: str, cfg: config.Config) -> tuple[store.Meta, providers.Provider, dict[str, dict[str, str]], str]:
+    """The metadata, provider, variable overrides and secret of a credential, from the local store or the broker."""
     if store.exists(name):
         meta = store.load_meta(name)
-        return providers.get(meta.provider), cfg.provider_vars, store.read_secret(name)
+        return meta, providers.get(meta.provider), cfg.provider_vars, store.read_secret(name)
     if alias := cfg.broker.get("ssh"):
-        _meta, provider, broker_vars, secret = broker.fetch(alias, name)
+        meta, provider, broker_vars, secret = broker.fetch(alias, name)
         overrides = {provider.name: broker_vars | cfg.provider_vars.get(provider.name, {})}
-        return provider, overrides, secret
+        return meta, provider, overrides, secret
     store.load_meta(name)
     raise AgentKeysError(f"no credential named {name!r}")
 
 
+MINT_PLACEHOLDER = "<minted at run time>"  # noqa: S105 - shown by --dry-run instead of a token
+
+
+def usable_secret(
+    meta: store.Meta, provider: providers.Provider, secret: str, values: dict[str, str], dry_run: bool = False
+) -> str:
+    """What the tool receives: the stored secret, or for minting providers a short-lived credential made from it."""
+    if not provider.mint:
+        return secret
+    return MINT_PLACEHOLDER if dry_run else mint.mint(meta, provider, secret, values).secret
+
+
 def run_remote(opts: Options, cfg: config.Config, tool: str | None, name: str, source: str) -> int:
     host = opts.on or ""
-    provider, _, secret = obtain(name, cfg)
+    meta, provider, _, secret = obtain(name, cfg)
     node = config.find_node(cfg, host)
     if opts.proxy_port is not None:
         values = providers.variables(provider, cfg.provider_vars)
     else:
         values = providers.variables(provider, node.provider_vars if node else {})
+    secret = usable_secret(meta, provider, secret, values, opts.dry_run)
     plan = launch.build(provider, tool, secret, opts.env_vars, remote.remote_file_path, values)
     env = dict(plan.env)
     env["AGENT_KEYS_ACTIVE"] = name
@@ -254,7 +268,7 @@ def run(opts: Options) -> int:
             return launch.supervise(executable, opts.command, env, cleanups)
         os.execv(executable, opts.command)
 
-    provider, overrides, secret = obtain(name, cfg)
+    meta, provider, overrides, secret = obtain(name, cfg)
 
     run_dir: Path | None = None
 
@@ -266,6 +280,7 @@ def run(opts: Options) -> int:
         return str(run_dir / file_name)
 
     values = providers.variables(provider, {} if opts.via else overrides)
+    secret = usable_secret(meta, provider, secret, values, opts.dry_run)
     plan = launch.build(provider, tool, secret, opts.env_vars, file_path, values)
     env = launch.base_env(opts.clean_env)
     env.update(plan.env)
