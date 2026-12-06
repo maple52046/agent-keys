@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-keys"
-version = "0.1.0"
+version = "0.2.0"
 description = "Encrypted credentials for agent CLIs and developer tools, injected one process at a time."
 readme = "README.md"
 license = "MIT"

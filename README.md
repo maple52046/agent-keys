@@ -72,7 +72,8 @@ A corporate gateway needs a provider file first; copy
 | `runas --on <host> [--tmux <name>] ...` | Run it on another machine over ssh; that machine stores nothing. |
 | `runas --via <host> ...`, `runas --on <host> --proxy ...` | Send the tool's traffic through another machine. |
 | `agent-keys proxy serve` | The loopback CONNECT proxy those two use. |
-| `agent-keys skill install/status` | Install the agent skill that teaches agents to use runas. |
+| `agent-keys skill install/status` | Install the agent skills (`use-agent-keys`, `run-as`). |
+| `eval "$(agent-keys shell <credential>)"` | Make plain `gh`, `git`, `agent`, ... in this shell use one credential; `--off` ends it. |
 | `agent-keys init` | Create the identity and the store. |
 | `agent-keys add` / `import` | Store a credential (secret read from a prompt, stdin, or a file). |
 | `agent-keys list` / `show` | Show metadata only: provider, owner, purpose, scopes, expiry, last use. |
@@ -107,12 +108,17 @@ Run any command with `--help` for details.
 - `AGENT_KEYS_ALLOW=a,b` limits which credentials a process tree can decrypt; `runas --allow` narrows it for
   the command it starts and can never widen it.
 
-## Agent skill
+## Agent skills
 
-agent-keys ships [`use-agent-keys`](src/agent_keys/skills/use-agent-keys/SKILL.md), a skill in the
-[Agent Skills](https://agentskills.io) format that teaches Codex, Claude Code, Cursor and other agents to run tools
-with `runas`, turn key file paths into stored credentials, and brief delegated agents with credential names
-instead of keys. It is versioned with the CLI, so it always describes the commands you have installed.
+agent-keys ships two skills in the [Agent Skills](https://agentskills.io) format, versioned with the CLI so they
+always describe the commands you have installed:
+
+- [`run-as`](src/agent_keys/skills/run-as/SKILL.md) runs another skill as one credential without changing that
+  skill: `/run-as team-bot manage-project triage the inbox`. In agents whose shell keeps its environment (Cursor) it
+  starts a session with `agent-keys shell`, so the target skill's plain `gh` and `git` commands carry the identity;
+  in agents that start a fresh shell per command (Claude Code, Codex) it prefixes those commands with `runas`.
+- [`use-agent-keys`](src/agent_keys/skills/use-agent-keys/SKILL.md) teaches agents to run tools with `runas`, turn
+  key file paths into stored credentials, and brief delegated agents with credential names instead of keys.
 
 ```sh
 agent-keys skill install --user                       # every project on this machine

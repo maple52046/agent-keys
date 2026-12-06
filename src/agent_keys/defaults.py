@@ -9,12 +9,14 @@ The value "none" means "no credential": the tool runs with its own login.
 
 import os
 import re
+import shutil
+import sys
 import tomllib
 from pathlib import Path
 
-from . import paths
+from . import config, paths, tools
 from .config import Config
-from .errors import AgentKeysError
+from .errors import AgentKeysError, UsageError
 
 PROJECT_FILE = ".agent-keys.toml"
 NONE = "none"
@@ -83,3 +85,38 @@ def is_shim(path: str) -> bool:
             return SHIM_MARKER.encode() in fh.read(256)
     except OSError:
         return False
+
+
+def runas_path() -> str:
+    """The runas executable that shims call: next to the running program, in the checkout, or on PATH."""
+    candidates = [Path(sys.argv[0]).resolve().parent / "runas", Path(__file__).resolve().parents[2] / "bin" / "runas"]
+    found = next((str(c) for c in candidates if c.is_file()), None) or shutil.which("runas")
+    if not found:
+        raise AgentKeysError("cannot find the runas executable; install agent-keys with install.sh")
+    if "'" in found:
+        raise AgentKeysError(f"the path of runas contains a quote: {found}")
+    return found
+
+
+def install_shims(cfg: Config, directory: Path, tool_names: list[str]) -> list[Path]:
+    """Write shims for every executable of the given tools and record the shim directory in config.toml."""
+    paths.ensure_private_dir(directory)
+    table = tools.table(cfg)
+    runas = runas_path()
+    written = []
+    for tool in tool_names:
+        if tool not in table:
+            raise UsageError(f"unknown tool {tool!r}")
+        for executable in table[tool]:
+            shim = directory / executable
+            if shim.exists() and not is_shim(str(shim)):
+                raise AgentKeysError(f"{shim} exists and is not an agent-keys shim")
+            content = shim_script(runas, executable)
+            if not shim.exists() or shim.read_text() != content:
+                shim.write_text(content)
+                shim.chmod(0o755)
+            written.append(shim)
+    if cfg.shim_dir != str(directory):
+        cfg.shim_dir = str(directory)
+        config.save(cfg)
+    return written
