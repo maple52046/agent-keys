@@ -1,9 +1,12 @@
+import json
 import os
 import subprocess
+import sys
 import time
 from pathlib import Path
+from unittest import mock
 
-from support import SECRET, IsolatedTestCase
+from support import ROOT, SECRET, IsolatedTestCase
 
 from agent_keys import ageutil, config, errors, identity, nodes, paths, store
 
@@ -128,7 +131,7 @@ class NodeTest(IsolatedTestCase):
             return subprocess.run(["sh", "-c", script], input=payload, capture_output=True, env=remote_env, check=False)
 
         self.cli("node", "grant", "lab", "alice-gw")
-        message = nodes.sync(config.load(), "lab", runner=local_runner)
+        message = nodes.sync(config.load(), "lab", runner=local_runner).output
         self.assertIn("synced 1 credential", message)
         creds = remote_home / ".local/share/agent-keys/creds"
         self.assertEqual(
@@ -145,7 +148,7 @@ class NodeTest(IsolatedTestCase):
         (creds / "node-local.toml").write_text('name = "node-local"\nprovider = "cursor"\n')
         self.cli("node", "revoke", "lab", "alice-gw")
         self.cli("node", "grant", "lab", "bob-cursor")
-        message = nodes.sync(config.load(), "lab", runner=local_runner)
+        message = nodes.sync(config.load(), "lab", runner=local_runner).output
         self.assertIn("removed alice-gw", message)
         names = sorted(p.name for p in creds.iterdir())
         self.assertIn("bob-cursor.age", names)
@@ -157,3 +160,141 @@ class NodeTest(IsolatedTestCase):
         code, _, err = self.cli("node", "sync", "spare")
         self.assertIn("push node", err)
         self.assertEqual(Path(paths.config_file()).stat().st_mode & 0o777, 0o600)
+
+
+class NodeWorkspaceTest(IsolatedTestCase):
+    """A hub declares a node's workspace mappings; sync deploys them to a fake node in a separate HOME."""
+
+    def setUp(self):
+        super().setUp()
+        self.init_store()
+        self.add_provider("gw")
+        self.add_cred("alice-gw", "gw")
+        self.add_cred("carol-gw", "gw", "carol-" + SECRET)
+        self.node_identity, recipient = ageutil.keygen()
+        self.assertEqual(self.cli("node", "add", "lab", "--recipient", recipient, "--ssh", "lab-host")[0], 0)
+        self.remote = self.tmp / "remote"
+        (self.remote / ".config/agent-keys").mkdir(parents=True)
+        (self.remote / ".config/agent-keys/identity.txt").write_bytes(self.node_identity)
+        (self.remote / ".config/agent-keys/identity.txt").chmod(0o600)
+        launcher = self.remote / ".local/bin/agent-keys"
+        launcher.parent.mkdir(parents=True)
+        launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{ROOT / "bin" / "agent-keys"}" "$@"\n')
+        launcher.chmod(0o755)
+        self.project = self.remote / "workspaces" / "project" / "sub"
+        self.project.mkdir(parents=True)
+        self.remote_env = {k: v for k, v in os.environ.items() if not k.startswith(("AGENT_KEYS_", "XDG_"))} | {
+            "HOME": str(self.remote),
+            "SHELL": "/bin/sh",
+        }
+
+    def runner(self, script: str, payload: bytes) -> subprocess.CompletedProcess:
+        return subprocess.run(["sh", "-c", script], input=payload, capture_output=True, env=self.remote_env)
+
+    def sync(self) -> nodes.SyncResult:
+        return nodes.sync(config.load(), "lab", runner=self.runner)
+
+    def node_can_decrypt(self, name: str) -> bool:
+        try:
+            return ageutil.decrypt(store.secret_path(name), self.node_identity).decode() == SECRET
+        except Exception:
+            return False
+
+    def on_node(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, str(ROOT / "bin" / "runas"), *args],
+            cwd=self.project,
+            env=self.remote_env
+            | {k: v for k, v in os.environ.items() if k in ("AGENT_KEYS_RUNTIME_DIR", "AGENT_KEYS_ALLOW_DISK_RUNTIME")},
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
+
+    def test_mapping_is_deployed_without_a_grant_and_removed_with_it(self):
+        code, out, err = self.cli("workspace", "set", "--node", "lab", "~/workspaces/project", "codex", "alice-gw")
+        self.assertEqual(code, 0, err)
+        self.assertIn("node sync lab", out)
+        self.assertEqual(config.load().nodes["lab"].credentials, [])
+        self.assertTrue(self.node_can_decrypt("alice-gw"))
+        self.assertFalse((self.tmp / "data" / "shims").exists())
+
+        result = self.sync()
+        self.assertEqual(result.credentials, ["alice-gw"])
+        self.assertEqual(result.workspaces, 1)
+        synced = self.remote / ".config/agent-keys/workspaces.d" / f"{nodes.hub_name()}.toml"
+        self.assertIn('[workspaces."~/workspaces/project"]', synced.read_text())
+        self.assertIn('node = "lab"', synced.read_text())
+        shim = self.remote / ".local/share/agent-keys/shims/codex"
+        self.assertTrue(shim.exists(), result.output)
+        self.assertIn(f'export PATH="{shim.parent}:$PATH"', result.output)
+
+        proc = self.on_node("--shim", "codex", "exec")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.probe_output(proc)["env"]["AGENT_KEYS_GATEWAY_KEY"], SECRET)
+        proc = self.on_node("--dry-run", "codex")
+        self.assertIn(f"(workspace ~/workspaces/project (synced from {nodes.hub_name()});", proc.stdout)
+
+        self.cli("workspace", "unset", "--node", "lab", "~/workspaces/project")
+        self.assertFalse(self.node_can_decrypt("alice-gw"))
+        result = self.sync()
+        self.assertEqual(result.removed, ["alice-gw"])
+        self.assertFalse(synced.exists())
+        self.assertFalse((self.remote / ".local/share/agent-keys/creds/alice-gw.age").exists())
+
+    def test_granted_credential_outlives_its_mapping(self):
+        self.cli("node", "grant", "lab", "alice-gw")
+        self.cli("workspace", "set", "--node", "lab", "~/workspaces/project", "codex", "alice-gw")
+        code, out, _ = self.cli("node", "revoke", "lab", "alice-gw")
+        self.assertIn("workspace mappings use them", out)
+        self.assertTrue(self.node_can_decrypt("alice-gw"))
+        self.cli("node", "grant", "lab", "alice-gw")
+        self.cli("workspace", "unset", "--node", "lab", "~/workspaces/project", "codex")
+        self.assertTrue(self.node_can_decrypt("alice-gw"))
+        self.assertEqual(self.sync().credentials, ["alice-gw"])
+
+    def test_node_mappings_in_lists(self):
+        self.cli("workspace", "set", "--node", "lab", "~/workspaces/project", "codex", "carol-gw")
+        self.cli("workspace", "set", "~/workspaces/project", "codex", "alice-gw")
+        code, out, _ = self.cli("workspace", "list", "--node", "lab", "--json")
+        self.assertEqual(
+            json.loads(out),
+            [
+                {
+                    "node": "lab",
+                    "path": "~/workspaces/project",
+                    "tool": "codex",
+                    "credential": "carol-gw",
+                    "source": "hub config",
+                }
+            ],
+        )
+        code, out, _ = self.cli("workspace", "list", "--all", "--json")
+        self.assertEqual([r["node"] for r in json.loads(out)], [None, "lab"])
+        code, out, _ = self.cli("node", "list", "--json")
+        self.assertEqual(json.loads(out)["lab"]["workspaces"], {"~/workspaces/project": {"codex": "carol-gw"}})
+
+    def test_only_enrolled_nodes_take_mappings(self):
+        self.cli("node", "add", "spare", "--trust", "push", "--ssh", "spare-host")
+        code, _, err = self.cli("workspace", "set", "--node", "spare", "~/w", "codex", "alice-gw")
+        self.assertEqual(code, 2)
+        self.assertIn("only enrolled nodes", err)
+        code, _, err = self.cli("workspace", "set", "--node", "nobody", "~/w", "codex", "alice-gw")
+        self.assertIn("no node named", err)
+
+    def test_sync_all_reports_each_node_as_json(self):
+        _, recipient = ageutil.keygen()
+        self.cli("node", "add", "lab2", "--recipient", recipient)
+        self.cli("node", "add", "spare", "--trust", "push", "--ssh", "spare-host")
+        self.cli("workspace", "set", "--node", "lab", "~/workspaces/project", "codex", "alice-gw")
+        with mock.patch.object(nodes, "ssh_runner", lambda alias: self.runner):
+            code, out, _ = self.cli("node", "sync", "--all", "--json")
+        self.assertEqual(code, 1)
+        results = {r["node"]: r for r in json.loads(out)}
+        self.assertEqual(sorted(results), ["lab", "lab2"])
+        self.assertTrue(results["lab"]["ok"])
+        self.assertEqual(results["lab"]["credentials"], ["alice-gw"])
+        self.assertFalse(results["lab2"]["ok"])
+        self.assertIn("no ssh alias", results["lab2"]["error"])
+        self.assertEqual(self.cli("node", "sync")[0], 2)

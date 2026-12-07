@@ -3,7 +3,9 @@
 Resolution order, first match wins:
   1. AGENT_KEYS_DEFAULT_<TOOL> in the environment (a delegating agent can set it for one job);
   2. [defaults] in the nearest .agent-keys.toml in the working directory or a parent (names only, safe to commit);
-  3. [defaults] in ~/.config/agent-keys/config.toml.
+  3. the workspace mapping in config.toml (or synced from a hub) for the longest directory containing the working
+     directory (see workspaces.py);
+  4. [defaults] in ~/.config/agent-keys/config.toml.
 The value "none" means "no credential": the tool runs with its own login.
 """
 
@@ -14,7 +16,7 @@ import sys
 import tomllib
 from pathlib import Path
 
-from . import config, paths, tools
+from . import config, paths, store, tools, workspaces
 from .config import Config
 from .errors import AgentKeysError, UsageError
 
@@ -45,18 +47,33 @@ def _project_defaults(path: Path) -> dict[str, str]:
 
 def resolve(tool: str | None, cwd: Path, cfg: Config) -> tuple[str | None, str]:
     """Return (credential or None, where the answer came from)."""
+    name, source, _ = resolve_mapping(tool, cwd, cfg)
+    return name, source
+
+
+def resolve_mapping(tool: str | None, cwd: Path, cfg: Config) -> tuple[str | None, str, workspaces.Mapping | None]:
+    """Like resolve, plus the workspace mapping that gave the answer, if one did."""
     if tool is None:
-        return None, "no tool"
+        return None, "no tool", None
     var = env_var(tool)
     if var in os.environ:
-        return _value(os.environ[var]), f"environment {var}"
+        return _value(os.environ[var]), f"environment {var}", None
     if (found := project_file(cwd)) is not None:
         project = _project_defaults(found)
         if tool in project:
-            return _value(project[tool]), f"project {found}"
+            return _value(project[tool]), f"project {found}", None
+    if (mapping := workspaces.match(tool, cwd, cfg)) is not None:
+        return _value(mapping.tools[tool]), mapping.label, mapping
     if tool in cfg.defaults:
-        return _value(cfg.defaults[tool]), f"user config {paths.config_file()}"
-    return None, "not set"
+        return _value(cfg.defaults[tool]), f"user config {paths.config_file()}", None
+    return None, "not set", None
+
+
+def require_mapped(tool: str | None, name: str, mapping: workspaces.Mapping | None, cfg: Config) -> None:
+    """Fail with the mapping and the fix when a workspace maps a credential this machine cannot obtain."""
+    if mapping is None or tool is None or store.exists(name) or cfg.broker.get("ssh"):
+        return
+    raise AgentKeysError(mapping.missing(tool, name))
 
 
 def _value(raw: str) -> str | None:
@@ -70,6 +87,13 @@ def default_shim_dir() -> Path:
 
 def shim_dirs(cfg: Config) -> list[str]:
     return [d for d in {cfg.shim_dir, str(default_shim_dir())} if d]
+
+
+def path_hint(directory: Path) -> str:
+    return (
+        "activate the shims by putting this first in PATH (for zsh in ~/.zshenv, for bash and sh in ~/.profile): "
+        f'export PATH="{directory}:$PATH"'
+    )
 
 
 def shim_script(runas: str, command: str) -> str:

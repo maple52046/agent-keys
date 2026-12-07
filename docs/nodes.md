@@ -42,6 +42,31 @@ agent-keys node sync lab-1           # deletes the node's copy
 The node may still hold an old copy if it was offline or compromised. Rotate the key at its provider when that
 matters.
 
+### Workspace mappings on nodes
+
+The hub can also decide which credential a tool uses under a directory on the node, so the project checked out
+there needs no `.agent-keys.toml` (see [workspace mappings](defaults.md#workspace-mappings)):
+
+```sh
+agent-keys workspace set --node lab-1 '~/workspaces/<project>' gh <cred>
+agent-keys node sync lab-1
+```
+
+- A mapped credential needs no grant: sync copies granted and mapped credentials alike, and re-encrypts a mapped
+  credential for the node as soon as the mapping is set.
+- Sync writes the node's mappings to `~/.config/agent-keys/workspaces.d/<hub>.toml` on the node and rewrites it
+  every time. Mappings in the node's own `config.toml` win over it for the same path.
+- Sync runs `agent-keys shim install <tools>` on the node in a login shell for the mapped tools. When the shim
+  directory is not on that shell's `PATH`, it prints the line to add (`~/.zshenv` for zsh, `~/.profile` for bash
+  and sh); it never edits shell files.
+- After `agent-keys workspace unset --node lab-1 ...`, the next sync removes the mapping file and the
+  credentials that only the mapping needed.
+
+`agent-keys node sync --all` syncs every enrolled node and exits non-zero when any of them fails; add `--json`
+for one result per node (`node`, `ok`, `credentials`, `workspaces`, `removed`, `output`, `error`).
+`agent-keys workspace list --node lab-1 --json` and `agent-keys node list --json` show what the hub declares; run
+`agent-keys default list --json` in the workspace on the node to see what it resolves.
+
 ## Push: machines that store nothing
 
 For borrowed, idle or short-lived machines, skip enrollment and push the credential for one command:
