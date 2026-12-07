@@ -84,7 +84,7 @@ A corporate gateway needs a provider file first; copy
 | `agent-keys edit` / `rm` | Change metadata, or delete a credential (deleting does not revoke it). |
 | `agent-keys providers` / `doctor` / `status` | Inspect providers, the installation, and the identity. |
 | `agent-keys unlock` / `lock` | Unlock a passphrase-protected identity for a limited time, or forget it now. |
-| `agent-keys node add/grant/revoke/sync/rm/list` | Let another machine use a subset of your credentials. |
+| `agent-keys node add/grant/revoke/sync/set-trust/rm/list` | Let another machine use a subset of your credentials. |
 | `agent-keys broker serve/authorize/use/list/log` | Serve granted credentials to machines that ask over ssh. |
 | `agent-keys var list/set/unset` | Override a provider variable (such as a gateway URL) on this machine. |
 | `agent-keys default list/set/unset` | Choose the credential a tool uses when none is named. |

@@ -153,6 +153,18 @@ agent-keys node sync lab-4
   enrolled node, and warns when the node has no broker configured.
 - Every use of a mapped tool fetches the credential over ssh, so the hub must be reachable at that moment.
 
+## Changing a node's mode
+
+`agent-keys node set-trust <node> <push|broker|enrolled>` switches a node between the three modes. It keeps the
+node's ssh target, grants, variables and workspace mappings. Then it prints what remains to do on the node.
+
+- Becoming enrolled needs the node's recipient (`--recipient age1...` or `--fetch-recipient`). It re-encrypts the
+  node's credentials to that recipient; copy them with `agent-keys node sync <node>`.
+- Leaving enrolled drops the recipient and re-encrypts the credentials without it. For a broker node,
+  `agent-keys node sync <node>` then deletes the copies it synced. A push node cannot be synced, so delete them
+  there by hand.
+- A node with workspace mappings cannot become a push node; unset its mappings first.
+
 ## Passphrase identities and unlocking
 
 With `init --passphrase`, the identity is stored as `identity.age`. Nothing can be decrypted until a person

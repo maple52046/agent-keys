@@ -780,6 +780,37 @@ def cmd_node_revoke(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_node_set_trust(args: argparse.Namespace) -> int:
+    cfg = config.load()
+    _resolve_node(cfg, args)
+    recipient = args.recipient or ""
+    if args.fetch_recipient:
+        ssh = cfg.nodes[args.node].ssh
+        if not ssh:
+            raise UsageError(f"node {args.node} has no ssh target to fetch the recipient from; pass --recipient")
+        recipient = nodes.fetch_recipient(ssh)
+    node, previous = nodes.set_trust(cfg, args.node, args.trust, recipient)
+    if previous == node.trust:
+        print(f"{node.name} is already a {node.trust} node" + (" (recipient updated)" if recipient else ""))
+        return 0
+    print(f"{node.name}: {previous} -> {node.trust}")
+    if previous == "enrolled":
+        print(
+            f"its synced copies stay on the node until you delete them there "
+            f"(rm ~/.local/share/agent-keys/creds/.synced-from-{nodes.hub_name()} and the files it lists)"
+            if node.trust == "push"
+            else f"delete its synced copies with: agent-keys node sync {node.name}"
+        )
+    if node.trust == "enrolled":
+        print(f"copy its credentials to it with: agent-keys node sync {node.name}")
+    elif node.trust == "broker":
+        print(
+            "on the node: agent-keys broker use <hub> --identity <key>; "
+            f"here: agent-keys broker authorize {node.name} --key <its public key> --install"
+        )
+    return 0
+
+
 def cmd_node_rm(args: argparse.Namespace) -> int:
     cfg = config.load()
     _resolve_node(cfg, args)
@@ -1103,6 +1134,14 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("node")
     q.add_argument("names", nargs="+")
     q.set_defaults(func=cmd_node_revoke)
+    q = nsub.add_parser(
+        "set-trust", help="change a node to push, broker or enrolled, keeping its grants, variables and mappings"
+    )
+    q.add_argument("node")
+    q.add_argument("trust", choices=config.TRUST_LEVELS)
+    q.add_argument("--recipient", help="the node's age recipient, needed to become enrolled")
+    q.add_argument("--fetch-recipient", action="store_true", help="read the recipient over ssh")
+    q.set_defaults(func=cmd_node_set_trust)
     q = nsub.add_parser("rm", help="remove a node")
     q.add_argument("node")
     q.add_argument("--yes", action="store_true")
