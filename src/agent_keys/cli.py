@@ -805,8 +805,12 @@ def cmd_node_set_trust(args: argparse.Namespace) -> int:
         print(f"copy its credentials to it with: agent-keys node sync {node.name}")
     elif node.trust == "broker":
         print(
-            "on the node: agent-keys broker use <hub> --identity <key>; "
-            f"here: agent-keys broker authorize {node.name} --key <its public key> --install"
+            "finish the setup (docs/nodes.md, Broker):\n"
+            "  on the node: ssh-keygen -t ed25519 -N '' -f ~/.ssh/agent-keys-broker\n"
+            "               agent-keys broker use <user@hub> --identity ~/.ssh/agent-keys-broker\n"
+            f"  here:        ssh <node> cat .ssh/agent-keys-broker.pub | "
+            f"agent-keys broker authorize {node.name} --key - --install\n"
+            "  on the node: ssh -o StrictHostKeyChecking=accept-new -i ~/.ssh/agent-keys-broker <user@hub> list"
         )
     return 0
 
