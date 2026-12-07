@@ -8,7 +8,7 @@ from unittest import mock
 
 from support import ROOT, SECRET, IsolatedTestCase
 
-from agent_keys import ageutil, config, errors, identity, nodes, paths, store
+from agent_keys import ageutil, broker, config, errors, identity, nodes, paths, store
 
 PASSPHRASE = "correct horse battery staple"
 
@@ -275,11 +275,11 @@ class NodeWorkspaceTest(IsolatedTestCase):
         code, out, _ = self.cli("node", "list", "--json")
         self.assertEqual(json.loads(out)["lab"]["workspaces"], {"~/workspaces/project": {"codex": "carol-gw"}})
 
-    def test_only_enrolled_nodes_take_mappings(self):
+    def test_push_nodes_take_no_mappings(self):
         self.cli("node", "add", "spare", "--trust", "push", "--ssh", "spare-host")
         code, _, err = self.cli("workspace", "set", "--node", "spare", "~/w", "codex", "alice-gw")
         self.assertEqual(code, 2)
-        self.assertIn("only enrolled nodes", err)
+        self.assertIn("need an enrolled or broker node", err)
         code, _, err = self.cli("workspace", "set", "--node", "nobody", "~/w", "codex", "alice-gw")
         self.assertIn("no node named", err)
 
@@ -324,3 +324,44 @@ class NodeWorkspaceTest(IsolatedTestCase):
         self.assertIn("several nodes (lab2, lab3)", err)
         code, _, err = self.cli("node", "grant", "192.0.2.99", "alice-gw")
         self.assertIn("no node named or reached at", err)
+
+    def test_broker_node_gets_mappings_and_the_broker_serves_them(self):
+        self.cli("node", "add", "edge", "--trust", "broker", "--ssh", "edge-host")
+        code, out, err = self.cli("workspace", "set", "--node", "edge", "~/workspaces/project", "codex", "alice-gw")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(store.load_meta("alice-gw").recipients, ["self"])
+
+        code, doc = broker.serve("edge", "get alice-gw")
+        self.assertEqual(code, 0, doc)
+        self.assertEqual(json.loads(doc)["secret"], SECRET)
+        self.assertEqual([m["name"] for m in json.loads(broker.serve("edge", "list")[1])["credentials"]], ["alice-gw"])
+        self.assertEqual(broker.serve("edge", "get carol-gw")[0], 1)
+
+        result = nodes.sync(config.load(), "edge", runner=self.runner)
+        self.assertEqual(result.credentials, [])
+        self.assertIn("the broker serves their credentials", result.output)
+        self.assertIn("this node has no broker", result.output)
+        self.assertFalse(any((self.remote / ".local/share/agent-keys/creds").glob("*.age")))
+        synced = self.remote / ".config/agent-keys/workspaces.d" / f"{nodes.hub_name()}.toml"
+        self.assertIn('node = "edge"', synced.read_text())
+        self.assertTrue((self.remote / ".local/share/agent-keys/shims/codex").exists())
+
+        (self.remote / ".config/agent-keys/config.toml").write_text('[broker]\nssh = "hub-host"\n')
+        self.assertNotIn("no broker", nodes.sync(config.load(), "edge", runner=self.runner).output)
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "bin" / "agent-keys"), "default", "list", "--json"],
+            cwd=self.project,
+            env=self.remote_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        row = {r["tool"]: r for r in json.loads(proc.stdout)}["codex"]
+        self.assertEqual((row["credential"], row["available"]), ("alice-gw", True))
+        self.assertIn("synced from", row["source"])
+
+        self.assertIn("edge", nodes.sync_targets(config.load()))
+        self.cli("workspace", "unset", "--node", "edge", "~/workspaces/project")
+        self.assertEqual(broker.serve("edge", "get alice-gw")[0], 1)
+        nodes.sync(config.load(), "edge", runner=self.runner)
+        self.assertFalse(synced.exists())
