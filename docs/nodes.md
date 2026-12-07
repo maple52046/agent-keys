@@ -116,12 +116,20 @@ ssh-keygen -t ed25519 -N "" -f ~/.ssh/agent-keys-broker
 agent-keys broker use you@hub.example.com --identity ~/.ssh/agent-keys-broker
 ```
 
-On the hub, register the machine, grant credentials, and authorize its key with a forced command:
+On the hub, register the machine (or switch an existing node with `agent-keys node set-trust lab-4 broker`), grant
+credentials, and authorize its key with a forced command:
 
 ```sh
-agent-keys node add lab-4 --trust broker
+agent-keys node add lab-4 --trust broker --ssh lab-4
 agent-keys node grant lab-4 alice-gateway
-agent-keys broker authorize lab-4 --key lab-4.pub --install
+ssh lab-4 cat .ssh/agent-keys-broker.pub | agent-keys broker authorize lab-4 --key - --install
+```
+
+The first request from the machine has to accept the hub's host key, because the broker connects with
+`BatchMode=yes`. On the machine, send one request by hand; it also proves the key works:
+
+```sh
+ssh -o StrictHostKeyChecking=accept-new -i ~/.ssh/agent-keys-broker you@hub.example.com list
 ```
 
 The `authorized_keys` entry runs `agent-keys broker serve --node lab-4` with `restrict` (no shell, pty or
@@ -157,6 +165,9 @@ agent-keys node sync lab-4
 
 `agent-keys node set-trust <node> <push|broker|enrolled>` switches a node between the three modes. It keeps the
 node's ssh target, grants, variables and workspace mappings. Then it prints what remains to do on the node.
+The steps for the new mode are those of a new node of that mode: [enrolled](#enrolled-nodes) (install, `init`) or
+[broker](#broker-machines-that-fetch-credentials-on-demand) (install, a broker key, `broker use`, `broker authorize`).
+The node needs a version of agent-keys with the features you use there, such as workspace mappings.
 
 - Becoming enrolled needs the node's recipient (`--recipient age1...` or `--fetch-recipient`). It re-encrypts the
   node's credentials to that recipient; copy them with `agent-keys node sync <node>`.
