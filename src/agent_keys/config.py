@@ -120,11 +120,27 @@ def load() -> Config:
     )
 
 
+def _nodes_reached_at(cfg: Config, host: str) -> list[Node]:
+    """Nodes whose ssh target is `host`, or `user@host`."""
+    return [n for n in cfg.nodes.values() if n.ssh and host in (n.ssh, n.ssh.rpartition("@")[2])]
+
+
 def find_node(cfg: Config, host: str) -> Node | None:
-    """The node registered under `host`, either by name or by ssh alias."""
+    """The node registered under `host`: by name, else by its ssh target (alias, address, or user@address)."""
     if host in cfg.nodes:
         return cfg.nodes[host]
-    return next((n for n in cfg.nodes.values() if n.ssh == host), None)
+    matches = _nodes_reached_at(cfg, host)
+    return matches[0] if len(matches) == 1 else None
+
+
+def get_node(cfg: Config, key: str) -> Node:
+    """Like find_node, but explain what went wrong."""
+    if (node := find_node(cfg, key)) is not None:
+        return node
+    if matches := _nodes_reached_at(cfg, key):
+        names = ", ".join(sorted(n.name for n in matches))
+        raise AgentKeysError(f"{key!r} is the ssh target of several nodes ({names}); name one of them")
+    raise AgentKeysError(f"no node named or reached at {key!r}; see: agent-keys node list")
 
 
 def save(cfg: Config) -> None:

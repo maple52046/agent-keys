@@ -31,9 +31,8 @@ def validate_node_name(name: str) -> str:
 
 
 def get(cfg: Config, name: str) -> Node:
-    if name not in cfg.nodes:
-        raise AgentKeysError(f"no node named {name!r}; see: agent-keys node list")
-    return cfg.nodes[name]
+    """A node by its name or its ssh target."""
+    return config.get_node(cfg, name)
 
 
 def ssh_runner(alias: str) -> Runner:
@@ -110,7 +109,7 @@ def revoke(cfg: Config, node_name: str, names: list[str]) -> list[str]:
 def remove(cfg: Config, node_name: str) -> list[str]:
     node = get(cfg, node_name)
     names = sorted(node.synced_credentials())
-    del cfg.nodes[node_name]
+    del cfg.nodes[node.name]
     config.save(cfg)
     if node.recipient:
         _reencrypt(cfg, [n for n in names if store.exists(n)])
