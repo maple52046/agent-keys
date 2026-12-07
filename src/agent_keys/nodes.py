@@ -138,9 +138,10 @@ def _shim_tools(node: Node) -> list[str]:
 
 
 def build_sync(cfg: Config, node: Node) -> tuple[str, bytes, list[str]]:
-    """Return the remote script, the tar payload, and the credentials it carries."""
+    """Return the remote script, the tar payload, and the credentials it carries (none for a broker node)."""
     hub = hub_name()
-    names = sorted(n for n in node.synced_credentials() if store.exists(n))
+    stores = node.trust == "enrolled"
+    names = sorted(n for n in node.synced_credentials() if store.exists(n)) if stores else []
     stale = [n for n in names if node.name not in store.load_meta(n).recipients]
     if stale:
         _reencrypt(cfg, stale)
@@ -173,6 +174,20 @@ def build_sync(cfg: Config, node: Node) -> tuple[str, bytes, list[str]]:
         )
         shims = (
             f'"${{SHELL:-/bin/sh}}" -lc {shlex.quote(install)} </dev/null || echo "warning: shim install failed" >&2'
+        )
+    if stores:
+        check = (
+            'if [ ! -e "$cfg/identity.txt" ] && [ ! -e "$cfg/identity.age" ]; then\n'
+            '  echo "warning: no identity on this node; run: agent-keys init --passphrase" >&2\n'
+            "fi\n"
+            f'echo "synced {len(names)} credential(s) from {hub}"'
+        )
+    else:
+        check = (
+            "if ! grep -qs '^\\[broker\\]' \"$cfg/config.toml\"; then\n"
+            '  echo "warning: this node has no broker; run: agent-keys broker use <hub> --identity <key>" >&2\n'
+            "fi\n"
+            f'echo "synced the workspace mappings from {hub}; the broker serves their credentials"'
         )
     script = f"""set -eu
 umask 077
@@ -207,10 +222,7 @@ elif [ -f "$ws" ]; then
   echo "removed the workspace mappings from {hub}"
 fi
 {shims}
-if [ ! -e "$cfg/identity.txt" ] && [ ! -e "$cfg/identity.age" ]; then
-  echo "warning: no identity on this node; run: agent-keys init --passphrase" >&2
-fi
-echo "synced {len(names)} credential(s) from {hub}"
+{check}
 """
     return script, buffer.getvalue(), names
 
@@ -228,9 +240,8 @@ class SyncResult:
 
 def sync(cfg: Config, node_name: str, runner: Runner | None = None) -> SyncResult:
     node = get(cfg, node_name)
-    if node.trust != "enrolled":
-        hint = "use runas --on" if node.trust == "push" else "it fetches credentials from the broker"
-        raise AgentKeysError(f"node {node.name!r} is a {node.trust} node and stores nothing ({hint})")
+    if node.trust == "push":
+        raise AgentKeysError(f"node {node.name!r} is a push node and stores nothing (use runas --on)")
     if runner is None:
         if not node.ssh:
             raise AgentKeysError(f"node {node.name!r} has no ssh alias; set one with: agent-keys node add ... --ssh")
@@ -241,9 +252,9 @@ def sync(cfg: Config, node_name: str, runner: Runner | None = None) -> SyncResul
     err = proc.stderr.decode(errors="replace").strip()
     if proc.returncode != 0:
         raise AgentKeysError(f"sync to {node.name} failed: {err.splitlines()[-1] if err else proc.returncode}")
-    missing = sorted(node.synced_credentials() - set(names))
+    missing = sorted(n for n in node.synced_credentials() if not store.exists(n))
     lines = [x for x in (out, err) if x]
-    lines += [f"warning: {n} is granted or mapped to {node.name} but not in this store; not synced" for n in missing]
+    lines += [f"warning: {n} is granted or mapped to {node.name} but not in this store" for n in missing]
     removed = [line[len("removed ") :] for line in out.splitlines() if re.fullmatch(r"removed [a-z0-9._-]+", line)]
     return SyncResult(
         node=node.name,
@@ -256,8 +267,12 @@ def sync(cfg: Config, node_name: str, runner: Runner | None = None) -> SyncResul
 
 
 def sync_targets(cfg: Config) -> list[str]:
-    """The nodes `node sync --all` visits: every enrolled node (push and broker nodes store nothing)."""
-    return sorted(name for name, node in cfg.nodes.items() if node.trust == "enrolled")
+    """The nodes `node sync --all` visits: enrolled nodes, and broker nodes the hub can reach or has mappings for."""
+    return sorted(
+        name
+        for name, node in cfg.nodes.items()
+        if node.trust == "enrolled" or (node.trust == "broker" and (node.ssh or any(node.workspaces.values())))
+    )
 
 
 def describe(node: Node) -> str:

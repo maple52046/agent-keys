@@ -66,7 +66,10 @@ agent-keys node sync lab-1
 - After `agent-keys workspace unset --node lab-1 ...`, the next sync removes the mapping file and the
   credentials that only the mapping needed.
 
-`agent-keys node sync --all` syncs every enrolled node and exits non-zero when any of them fails; add `--json`
+Broker nodes take workspace mappings too; see [the broker section](#workspace-mappings-on-broker-nodes).
+
+`agent-keys node sync --all` syncs every enrolled node, and every broker node that has an ssh target or mappings,
+and exits non-zero when any of them fails; add `--json`
 for one result per node (`node`, `ok`, `credentials`, `workspaces`, `removed`, `output`, `error`).
 `agent-keys workspace list --node lab-1 --json` and `agent-keys node list --json` show what the hub declares; run
 `agent-keys default list --json` in the workspace on the node to see what it resolves.
@@ -122,7 +125,8 @@ agent-keys broker authorize lab-4 --key lab-4.pub --install
 ```
 
 The `authorized_keys` entry runs `agent-keys broker serve --node lab-4` with `restrict` (no shell, pty or
-forwarding), so the key can only send `list` or `get <credential>`, and only granted credentials are answered.
+forwarding), so the key can only send `list` or `get <credential>`, and only granted credentials (and those its
+workspace mappings name) are answered.
 Provider definitions and the node's variables (`agent-keys var set --node lab-4 ...`) travel with the answer.
 
 Then on the machine `runas alice-gateway claude` works; `agent-keys broker list` shows what is granted. On the hub,
@@ -132,6 +136,22 @@ unlocked.
 Anyone who controls the machine's broker key can fetch the granted credentials while the key is authorized, as
 with an enrolled node. The difference is that nothing is stored there, every fetch is logged, and removing the
 `authorized_keys` line revokes access at once.
+
+### Workspace mappings on broker nodes
+
+A broker node can take workspace mappings from the hub, so a plain `gh` in a workspace there fetches the mapped
+credential from the broker:
+
+```sh
+agent-keys node add lab-4 --trust broker --ssh lab-4   # the hub needs ssh to the node to deploy mappings
+agent-keys workspace set --node lab-4 '~/workspaces/<project>' gh <cred>
+agent-keys node sync lab-4
+```
+
+- The broker answers a mapped credential without a grant, and stops answering it once the mapping is unset.
+- Sync copies no credentials to a broker node. It writes the mappings and installs the shims as it does for an
+  enrolled node, and warns when the node has no broker configured.
+- Every use of a mapped tool fetches the credential over ssh, so the hub must be reachable at that moment.
 
 ## Passphrase identities and unlocking
 

@@ -2,8 +2,8 @@
 
 On the hub, each such machine gets a dedicated ssh key whose authorized_keys entry forces
 `agent-keys broker serve --node <name>`. That command answers two requests, `list` and `get <credential>`, only for
-credentials granted to the node, and records every request in an audit log. On the machine, runas asks the broker
-for any credential that is not in its local store; nothing is written to its disk.
+credentials granted to the node or named by its workspace mappings, and records every request in an audit log. On
+the machine, runas asks the broker for any credential that is not in its local store; nothing is written to its disk.
 """
 
 import datetime as dt
@@ -52,13 +52,14 @@ def serve(node_name: str, request: str) -> tuple[int, str]:
     if node is None:
         _audit(node_name, request, "", "unknown node")
         return 1, json.dumps({"error": f"unknown node {node_name!r}"})
+    allowed = node.synced_credentials()
     if words == ["list"]:
-        metas = [store.load_meta(n).to_toml() for n in node.credentials if store.exists(n)]
+        metas = [store.load_meta(n).to_toml() for n in sorted(allowed) if store.exists(n)]
         _audit(node_name, "list", "", "ok")
         return 0, json.dumps({"credentials": metas})
     if len(words) == 2 and words[0] == "get" and store.NAME_RE.match(words[1]):
         name = words[1]
-        if name not in node.credentials or not store.exists(name):
+        if name not in allowed or not store.exists(name):
             _audit(node_name, "get", name, "denied")
             return 1, json.dumps({"error": f"credential {name!r} is not granted to {node_name}"})
         try:
