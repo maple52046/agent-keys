@@ -71,6 +71,32 @@ def add(cfg: Config, name: str, recipient: str, ssh: str, trust: str) -> Node:
     return node
 
 
+def set_trust(cfg: Config, node_name: str, trust: str, recipient: str = "") -> tuple[Node, str]:
+    """Change how a node gets credentials, keeping its ssh target, grants, variables and mappings.
+
+    Returns the node and its previous trust. Becoming enrolled needs a recipient (given, or the one already
+    recorded) and re-encrypts the node's credentials to it; leaving enrolled drops the recipient and re-encrypts
+    them without it.
+    """
+    node = get(cfg, node_name)
+    if trust not in config.TRUST_LEVELS:
+        raise UsageError(f"trust must be one of {', '.join(config.TRUST_LEVELS)}")
+    if trust == "push" and any(node.workspaces.values()):
+        raise UsageError(
+            f"node {node.name!r} has workspace mappings, which a push node cannot use; "
+            f"remove them first (agent-keys workspace list --node {node.name})"
+        )
+    new_recipient = recipient or (node.recipient if trust == "enrolled" else "")
+    if trust == "enrolled" and not new_recipient.startswith("age1"):
+        raise UsageError("an enrolled node needs an age recipient (age1...); pass --recipient or --fetch-recipient")
+    previous, old_recipient = node.trust, node.recipient
+    node.trust, node.recipient = trust, new_recipient
+    config.save(cfg)
+    if old_recipient != new_recipient:
+        _reencrypt(cfg, sorted(n for n in node.synced_credentials() if store.exists(n)))
+    return node, previous
+
+
 def _reencrypt(cfg: Config, names: list[str]) -> None:
     ident = identity.load()
     for name in names:
