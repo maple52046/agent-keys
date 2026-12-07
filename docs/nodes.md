@@ -29,6 +29,10 @@ agent-keys node grant lab-1 alice-gateway bob-cursor   # re-encrypts them for la
 agent-keys node sync lab-1                             # copies only the granted credentials over ssh
 ```
 
+`--ssh` is what the hub passes to `ssh`: an alias from `~/.ssh/config`, an address, or `user@address`. Commands that
+take a node (`grant`, `revoke`, `sync`, `rm`, `--node`) accept its name or its ssh target, including the bare
+address of `user@address`. A target that several nodes share is refused; name the node instead.
+
 `sync` also copies the user providers those credentials need, and deletes credentials it synced earlier that are
 no longer granted. Credentials created on the node itself are left alone.
 

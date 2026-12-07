@@ -16,7 +16,7 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import paths
+from . import config, paths
 from .config import Config
 from .errors import AgentKeysError, UsageError
 
@@ -109,11 +109,9 @@ def match(tool: str, cwd: Path, cfg: Config) -> Mapping | None:
 def scope(cfg: Config, node_name: str | None) -> dict[str, dict[str, str]]:
     if node_name is None:
         return cfg.workspaces
-    if node_name not in cfg.nodes:
-        raise AgentKeysError(f"no node named {node_name!r}; see: agent-keys node list")
-    node = cfg.nodes[node_name]
+    node = config.get_node(cfg, node_name)
     if node.trust != "enrolled":
-        raise UsageError(f"node {node_name!r} is a {node.trust} node; only enrolled nodes receive workspace mappings")
+        raise UsageError(f"node {node.name!r} is a {node.trust} node; only enrolled nodes receive workspace mappings")
     return node.workspaces
 
 
@@ -152,8 +150,12 @@ def rows(cfg: Config, node_name: str | None = None, everything: bool = False) ->
 
     if node_name is None:
         add(None, sorted(local(cfg), key=lambda m: (m.path, m.hub)))
-    names = sorted(cfg.nodes) if everything else [] if node_name is None else [node_name]
-    for name in names:
-        node_map = cfg.nodes[name].workspaces if everything else scope(cfg, name)
-        add(name, [Mapping(p, t) for p, t in sorted(node_map.items())], "hub config")
+    if everything:
+        targets = [cfg.nodes[name] for name in sorted(cfg.nodes)]
+    else:
+        targets = [] if node_name is None else [config.get_node(cfg, node_name)]
+        if targets:
+            scope(cfg, node_name)
+    for node in targets:
+        add(node.name, [Mapping(p, t) for p, t in sorted(node.workspaces.items())], "hub config")
     return result

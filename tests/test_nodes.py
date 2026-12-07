@@ -298,3 +298,29 @@ class NodeWorkspaceTest(IsolatedTestCase):
         self.assertFalse(results["lab2"]["ok"])
         self.assertIn("no ssh alias", results["lab2"]["error"])
         self.assertEqual(self.cli("node", "sync")[0], 2)
+
+    def test_nodes_can_be_named_by_their_ssh_target(self):
+        _, recipient = ageutil.keygen()
+        self.assertEqual(self.cli("node", "add", "lab2", "--recipient", recipient, "--ssh", "user@192.0.2.10")[0], 0)
+        code, out, err = self.cli("workspace", "set", "--node", "192.0.2.10", "~/w", "codex", "alice-gw")
+        self.assertEqual(code, 0, err)
+        self.assertIn("on lab2:", out)
+        self.assertIn("node sync lab2", out)
+        self.assertEqual(config.load().nodes["lab2"].workspaces, {"~/w": {"codex": "alice-gw"}})
+        code, out, _ = self.cli("workspace", "list", "--node", "user@192.0.2.10", "--json")
+        self.assertEqual([r["node"] for r in json.loads(out)], ["lab2"])
+        self.assertEqual(self.cli("node", "grant", "lab-host", "carol-gw")[0], 0)
+        self.assertEqual(config.load().nodes["lab"].credentials, ["carol-gw"])
+        with mock.patch.object(nodes, "ssh_runner", lambda alias: self.runner):
+            code, out, _ = self.cli("node", "sync", "lab-host", "--json")
+        self.assertEqual(json.loads(out)[0]["node"], "lab")
+
+        self.assertEqual(self.cli("node", "add", "192.0.2.20", "--recipient", recipient, "--ssh", "192.0.2.20")[0], 0)
+        self.assertEqual(self.cli("workspace", "set", "--node", "192.0.2.20", "~/w", "codex", "alice-gw")[0], 0)
+
+        self.cli("node", "add", "lab3", "--recipient", recipient, "--ssh", "other@192.0.2.10")
+        code, _, err = self.cli("workspace", "set", "--node", "192.0.2.10", "~/w", "codex", "alice-gw")
+        self.assertNotEqual(code, 0)
+        self.assertIn("several nodes (lab2, lab3)", err)
+        code, _, err = self.cli("node", "grant", "192.0.2.99", "alice-gw")
+        self.assertIn("no node named or reached at", err)

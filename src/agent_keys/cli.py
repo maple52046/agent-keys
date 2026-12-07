@@ -562,7 +562,8 @@ def cmd_shim_uninstall(_args: argparse.Namespace) -> int:
 def _var_scope(cfg: config.Config, node_name: str | None) -> tuple[dict[str, dict[str, str]], str]:
     """Where variable overrides live: this machine's config, or a node's entry for runas --on."""
     if node_name:
-        return nodes.get(cfg, node_name).provider_vars, f"node {node_name}"
+        node = nodes.get(cfg, node_name)
+        return node.provider_vars, f"node {node.name}"
     return cfg.provider_vars, "this machine"
 
 
@@ -748,8 +749,15 @@ def cmd_node_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_node(cfg: config.Config, args: argparse.Namespace) -> None:
+    """Accept a node's ssh target (alias, address, or the address of user@address) where its name is expected."""
+    if getattr(args, "node", None):
+        args.node = nodes.get(cfg, args.node).name
+
+
 def cmd_node_grant(args: argparse.Namespace) -> int:
     cfg = config.load()
+    _resolve_node(cfg, args)
     added = nodes.grant(cfg, args.node, args.names)
     print(f"granted {', '.join(added) or 'nothing new'} to {args.node}")
     if cfg.nodes[args.node].trust == "enrolled":
@@ -759,6 +767,7 @@ def cmd_node_grant(args: argparse.Namespace) -> int:
 
 def cmd_node_revoke(args: argparse.Namespace) -> int:
     cfg = config.load()
+    _resolve_node(cfg, args)
     removed = nodes.revoke(cfg, args.node, args.names)
     print(f"revoked {', '.join(removed) or 'nothing'} from {args.node}")
     if still := sorted(set(removed) & cfg.nodes[args.node].mapped_credentials()):
@@ -772,8 +781,10 @@ def cmd_node_revoke(args: argparse.Namespace) -> int:
 
 
 def cmd_node_rm(args: argparse.Namespace) -> int:
+    cfg = config.load()
+    _resolve_node(cfg, args)
     _confirm(f"remove node {args.node} and re-encrypt its credentials without it?", args.yes)
-    names = nodes.remove(config.load(), args.node)
+    names = nodes.remove(cfg, args.node)
     print(f"removed node {args.node}; re-encrypted: {', '.join(names) or 'nothing'}")
     return 0
 
@@ -782,6 +793,7 @@ def cmd_node_sync(args: argparse.Namespace) -> int:
     cfg = config.load()
     if args.all == bool(args.node):
         raise UsageError("name a node, or pass --all")
+    _resolve_node(cfg, args)
     targets = nodes.sync_targets(cfg) if args.all else [args.node]
     results = []
     for name in targets:
@@ -821,6 +833,7 @@ def _install_shim_for(cfg: config.Config, tool: str) -> None:
 def cmd_workspace_set(args: argparse.Namespace) -> int:
     cfg = config.load()
     _check_mapped_credential(cfg, args.tool, args.credential)
+    _resolve_node(cfg, args)
     node = nodes.get(cfg, args.node) if args.node else None
     before = node.synced_credentials() if node else set()
     path, previous = workspaces.set_mapping(cfg, args.node, args.path, args.tool, args.credential)
@@ -838,6 +851,7 @@ def cmd_workspace_set(args: argparse.Namespace) -> int:
 
 def cmd_workspace_unset(args: argparse.Namespace) -> int:
     cfg = config.load()
+    _resolve_node(cfg, args)
     node = nodes.get(cfg, args.node) if args.node else None
     before = node.synced_credentials() if node else set()
     path, removed = workspaces.unset_mapping(cfg, args.node, args.path, args.tool)
@@ -854,7 +868,9 @@ def cmd_workspace_unset(args: argparse.Namespace) -> int:
 
 
 def cmd_workspace_list(args: argparse.Namespace) -> int:
-    rows = workspaces.rows(config.load(), args.node, args.all)
+    cfg = config.load()
+    _resolve_node(cfg, args)
+    rows = workspaces.rows(cfg, args.node, args.all)
     if args.json:
         print(json.dumps(rows, indent=2))
         return 0
