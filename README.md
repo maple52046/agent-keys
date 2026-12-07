@@ -43,8 +43,8 @@ runas --dry-run alice-gateway claude -p hi        # see what would be injected, 
 ```
 
 To use credentials on other machines, see [`docs/nodes.md`](docs/nodes.md). To give each tool a default
-credential (so a plain `codex` uses Alice's key while `claude` keeps its own login), see
-[`docs/defaults.md`](docs/defaults.md). For machines that cannot reach a provider themselves, see
+credential (so a plain `codex` uses Alice's key while `claude` keeps its own login), or a credential per
+workspace directory that a hub deploys to its nodes, see [`docs/defaults.md`](docs/defaults.md). For machines that cannot reach a provider themselves, see
 [`docs/tunnel.md`](docs/tunnel.md). For GitHub and other service tokens, see [`docs/tokens.md`](docs/tokens.md).
 
 A corporate gateway needs a provider file first; copy
@@ -88,6 +88,7 @@ A corporate gateway needs a provider file first; copy
 | `agent-keys broker serve/authorize/use/list/log` | Serve granted credentials to machines that ask over ssh. |
 | `agent-keys var list/set/unset` | Override a provider variable (such as a gateway URL) on this machine. |
 | `agent-keys default list/set/unset` | Choose the credential a tool uses when none is named. |
+| `agent-keys workspace set/unset/list` | Choose it per directory, here or (with `--node`, deployed by `node sync`) on a node. |
 | `agent-keys shim install/uninstall` | Make plain `codex`, `claude` and `agent` use their defaults. |
 
 Run any command with `--help` for details.

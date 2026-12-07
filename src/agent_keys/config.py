@@ -18,6 +18,14 @@ class Node:
     trust: str = "enrolled"
     credentials: list[str] = field(default_factory=list)
     provider_vars: dict[str, dict[str, str]] = field(default_factory=dict)
+    workspaces: dict[str, dict[str, str]] = field(default_factory=dict)
+
+    def mapped_credentials(self) -> set[str]:
+        """Credentials the node's workspace mappings name: sync copies them without a grant."""
+        return {cred for tools in self.workspaces.values() for cred in tools.values() if cred != "none"}
+
+    def synced_credentials(self) -> set[str]:
+        return set(self.credentials) | self.mapped_credentials()
 
     def to_toml(self) -> dict:
         doc: dict = {
@@ -28,7 +36,22 @@ class Node:
         }
         if any(self.provider_vars.values()):
             doc["provider_vars"] = {k: dict(sorted(v.items())) for k, v in sorted(self.provider_vars.items()) if v}
+        if any(self.workspaces.values()):
+            doc["workspaces"] = workspaces_toml(self.workspaces)
         return doc
+
+
+def workspaces_toml(workspaces: dict[str, dict[str, str]]) -> dict:
+    return {path: dict(sorted(tools.items())) for path, tools in sorted(workspaces.items()) if tools}
+
+
+def _workspaces(raw: dict, where: str) -> dict[str, dict[str, str]]:
+    result = {}
+    for path, tools in raw.items():
+        if not isinstance(tools, dict):
+            raise AgentKeysError(f"{where}: workspaces.{path!r} must be a table of tool = credential")
+        result[path] = {tool: str(cred) for tool, cred in tools.items()}
+    return result
 
 
 @dataclass
@@ -39,6 +62,7 @@ class Config:
     broker: dict[str, str] = field(default_factory=dict)
     shim_dir: str = ""
     provider_vars: dict[str, dict[str, str]] = field(default_factory=dict)
+    workspaces: dict[str, dict[str, str]] = field(default_factory=dict)
 
     def to_toml(self) -> dict:
         doc: dict = {}
@@ -46,6 +70,8 @@ class Config:
             doc["shim_dir"] = self.shim_dir
         if self.defaults:
             doc["defaults"] = dict(sorted(self.defaults.items()))
+        if any(self.workspaces.values()):
+            doc["workspaces"] = workspaces_toml(self.workspaces)
         if any(self.provider_vars.values()):
             doc["provider_vars"] = {k: dict(sorted(v.items())) for k, v in sorted(self.provider_vars.items()) if v}
         if self.tools:
@@ -79,6 +105,7 @@ def load() -> Config:
             provider_vars={
                 p: {k: str(v) for k, v in values.items()} for p, values in item.get("provider_vars", {}).items()
             },
+            workspaces=_workspaces(item.get("workspaces", {}), f"{path}: node {name}"),
         )
     return Config(
         defaults={k: str(v) for k, v in raw.get("defaults", {}).items()},
@@ -89,6 +116,7 @@ def load() -> Config:
         provider_vars={
             name: {k: str(v) for k, v in values.items()} for name, values in raw.get("provider_vars", {}).items()
         },
+        workspaces=_workspaces(raw.get("workspaces", {}), str(path)),
     )
 
 

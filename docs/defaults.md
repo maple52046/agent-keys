@@ -24,10 +24,43 @@ Resolution order, first match wins:
    codex = "team-gateway"
    ```
 
-3. `[defaults]` in `~/.config/agent-keys/config.toml`, written by `agent-keys default set`.
+3. The [workspace mapping](#workspace-mappings) for the working directory, in `config.toml` or synced from a hub.
+4. `[defaults]` in `~/.config/agent-keys/config.toml`, written by `agent-keys default set`.
 
 `none` at any level means "no credential". An explicit credential (`runas NAME ...`) always wins, and
 `AGENT_KEYS_ALLOW` applies to defaults too: a default outside the allowed list is an error, not a silent fallback.
+`agent-keys default list` shows where each answer came from; `--json` adds `available`, which is false when the
+credential is neither in the store nor obtainable from a broker.
+
+## Workspace mappings
+
+A workspace mapping chooses a tool's credential under a directory without putting anything in the project:
+
+```sh
+agent-keys workspace set '~/workspaces/<project>' gh <cred>     # quote it so your shell keeps the ~
+agent-keys workspace set '~/workspaces/<project>' git none      # git keeps its own login there
+agent-keys workspace list --json
+agent-keys workspace unset '~/workspaces/<project>' gh           # or omit the tool to drop the directory
+```
+
+```toml
+[workspaces."~/workspaces/<project>"]
+gh = "<cred>"
+```
+
+- Paths are absolute or start with `~/`, which is expanded on the machine that uses the mapping.
+- For each tool, the mapping of the longest directory that contains the working directory wins. Directories match
+  on whole path components after resolving symlinks, so `~/workspaces/<project>` does not cover
+  `~/workspaces/<project>-other`. Map each worktree outside the workspace on its own.
+- `.agent-keys.toml` and `AGENT_KEYS_DEFAULT_<TOOL>` still win over a mapping.
+- `set` checks the credential like `default set` does, and installs the tool's shim (printing the `PATH` line when
+  the shim directory is not on `PATH`).
+- When a mapping names a credential this machine does not have, the tool fails with the mapping and the command
+  that fixes it rather than running with another identity.
+
+A hub declares mappings for its nodes with `--node` and deploys them with `agent-keys node sync`; see
+[nodes](nodes.md#workspace-mappings-on-nodes). `agent-keys doctor` warns when a mapped tool has no shim or the shim
+directory is not on `PATH`.
 
 ## Shims
 
@@ -36,7 +69,7 @@ first in `PATH`:
 
 ```sh
 agent-keys shim install                     # codex, claude, agent, cursor-agent
-export PATH="$HOME/.local/share/agent-keys/shims:$PATH"   # in your shell profile
+export PATH="$HOME/.local/share/agent-keys/shims:$PATH"   # ~/.zshenv for zsh, ~/.profile for bash and sh
 ```
 
 A shim runs `runas --shim <tool> "$@"`. With a default, the tool gets that credential; without one, the real tool

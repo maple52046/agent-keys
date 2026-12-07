@@ -135,7 +135,7 @@ def save_meta(meta: Meta) -> None:
 def recipients_for(name: str, cfg: Config) -> dict[str, str]:
     result = {SELF: identity.recipient()}
     for node in cfg.nodes.values():
-        if name in node.credentials and node.recipient:
+        if name in node.synced_credentials() and node.recipient:
             result[node.name] = node.recipient
     return result
 

@@ -2,6 +2,7 @@
 
 import argparse
 import contextlib
+import dataclasses
 import datetime as dt
 import getpass
 import json
@@ -27,6 +28,7 @@ from . import (
     skill,
     store,
     tools,
+    workspaces,
 )
 from .errors import AgentKeysError, UsageError
 from .fsutil import memory_fs_type
@@ -459,6 +461,16 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
                 report("WARN", f"{meta.name}: encrypted to {meta.recipients}, expected {wanted}; re-encrypt it")
         if status := meta.expiry_status():
             report("WARN", f"{meta.name}: {status}")
+    mapped = sorted({t for m in workspaces.local(cfg) for t, c in m.tools.items() if c != defaults.NONE})
+    if mapped:
+        shim_dir = Path(cfg.shim_dir) if cfg.shim_dir else defaults.default_shim_dir()
+        table = tools.table(cfg)
+        for tool in mapped:
+            missing = [e for e in table.get(tool, []) if not defaults.is_shim(str(shim_dir / e))]
+            if missing:
+                report("WARN", f"workspace mappings use {tool} but {shim_dir} has no shim for {', '.join(missing)}")
+        if not _on_path(shim_dir):
+            report("WARN", f"workspace mappings need the shims, but {shim_dir} is not on PATH")
     return 1 if problems else 0
 
 
@@ -484,12 +496,14 @@ def cmd_default_list(args: argparse.Namespace) -> int:
     rows = []
     for tool in sorted(tools.table(cfg)):
         name, source = defaults.resolve(tool, Path.cwd(), cfg)
-        rows.append({"tool": tool, "credential": name or "", "source": source})
+        available = bool(name) and (store.exists(name) or bool(cfg.broker.get("ssh")))
+        rows.append({"tool": tool, "credential": name or "", "source": source, "available": available})
     if args.json:
         print(json.dumps(rows, indent=2))
         return 0
     for row in rows:
-        print(f"{row['tool']:10} {row['credential'] or '(none: own login)':28} {row['source']}")
+        missing = " (not on this machine)" if row["credential"] and not row["available"] else ""
+        print(f"{row['tool']:10} {row['credential'] or '(none: own login)':28} {row['source']}{missing}")
     return 0
 
 
@@ -520,10 +534,13 @@ def cmd_shim_install(args: argparse.Namespace) -> int:
     directory = Path(args.dir).expanduser() if args.dir else defaults.default_shim_dir()
     for shim in defaults.install_shims(cfg, directory, args.tools or ["codex", "claude", "cursor"]):
         print(f"installed {shim}")
-    on_path = any(os.path.realpath(p) == os.path.realpath(directory) for p in os.environ.get("PATH", "").split(":"))
-    if not on_path:
-        print(f'activate the shims by putting this first in PATH (shell profile): export PATH="{directory}:$PATH"')
+    if not _on_path(directory):
+        print(defaults.path_hint(directory))
     return 0
+
+
+def _on_path(directory: Path) -> bool:
+    return any(os.path.realpath(p) == os.path.realpath(directory) for p in os.environ.get("PATH", "").split(":"))
 
 
 def cmd_shim_uninstall(_args: argparse.Namespace) -> int:
@@ -741,8 +758,11 @@ def cmd_node_grant(args: argparse.Namespace) -> int:
 
 
 def cmd_node_revoke(args: argparse.Namespace) -> int:
-    removed = nodes.revoke(config.load(), args.node, args.names)
+    cfg = config.load()
+    removed = nodes.revoke(cfg, args.node, args.names)
     print(f"revoked {', '.join(removed) or 'nothing'} from {args.node}")
+    if still := sorted(set(removed) & cfg.nodes[args.node].mapped_credentials()):
+        print(f"{', '.join(still)} stay on {args.node}: its workspace mappings use them (agent-keys workspace list)")
     if removed:
         print(
             f"run `agent-keys node sync {args.node}` to delete its copies; "
@@ -759,7 +779,90 @@ def cmd_node_rm(args: argparse.Namespace) -> int:
 
 
 def cmd_node_sync(args: argparse.Namespace) -> int:
-    print(nodes.sync(config.load(), args.node))
+    cfg = config.load()
+    if args.all == bool(args.node):
+        raise UsageError("name a node, or pass --all")
+    targets = nodes.sync_targets(cfg) if args.all else [args.node]
+    results = []
+    for name in targets:
+        try:
+            results.append(nodes.sync(cfg, name))
+        except AgentKeysError as exc:
+            if not args.all and not args.json:
+                raise
+            results.append(nodes.SyncResult(node=name, error=str(exc)))
+    if args.json:
+        print(json.dumps([dataclasses.asdict(r) for r in results], indent=2))
+    else:
+        for result in results:
+            prefix = f"{result.node}: " if args.all else ""
+            text = result.output if result.ok else f"FAILED: {result.error}"
+            print("\n".join(prefix + line for line in text.splitlines()))
+    return 0 if all(r.ok for r in results) else 1
+
+
+def _check_mapped_credential(cfg: config.Config, tool: str, credential: str) -> None:
+    if tool not in tools.table(cfg):
+        raise UsageError(f"unknown tool {tool!r}; known: {', '.join(sorted(tools.table(cfg)))}")
+    if credential != defaults.NONE:
+        meta = store.load_meta(credential)
+        if tool not in providers.get(meta.provider).tools:
+            raise UsageError(f"provider {meta.provider} of {credential} has no adapter for {tool}")
+
+
+def _install_shim_for(cfg: config.Config, tool: str) -> None:
+    directory = Path(cfg.shim_dir) if cfg.shim_dir else defaults.default_shim_dir()
+    for shim in defaults.install_shims(cfg, directory, [tool]):
+        print(f"shim: {shim}")
+    if not _on_path(directory):
+        print(defaults.path_hint(directory))
+
+
+def cmd_workspace_set(args: argparse.Namespace) -> int:
+    cfg = config.load()
+    _check_mapped_credential(cfg, args.tool, args.credential)
+    node = nodes.get(cfg, args.node) if args.node else None
+    before = node.synced_credentials() if node else set()
+    path, previous = workspaces.set_mapping(cfg, args.node, args.path, args.tool, args.credential)
+    config.save(cfg)
+    where = f" on {args.node}" if args.node else ""
+    replaced = f" (was {previous})" if previous and previous != args.credential else ""
+    print(f"workspace {path}{where}: {args.tool} = {args.credential}{replaced}")
+    if node:
+        nodes.reencrypt_changed(cfg, node, before)
+        print(f"deploy it with: agent-keys node sync {args.node}")
+    elif args.credential != defaults.NONE:
+        _install_shim_for(cfg, args.tool)
+    return 0
+
+
+def cmd_workspace_unset(args: argparse.Namespace) -> int:
+    cfg = config.load()
+    node = nodes.get(cfg, args.node) if args.node else None
+    before = node.synced_credentials() if node else set()
+    path, removed = workspaces.unset_mapping(cfg, args.node, args.path, args.tool)
+    where = f" on {args.node}" if args.node else ""
+    if not removed:
+        print(f"no mapping{' for ' + args.tool if args.tool else ''} at {path}{where}")
+        return 0
+    config.save(cfg)
+    print(f"workspace {path}{where}: removed {', '.join(sorted(removed))}")
+    if node:
+        nodes.reencrypt_changed(cfg, node, before)
+        print(f"remove it from the node with: agent-keys node sync {args.node}")
+    return 0
+
+
+def cmd_workspace_list(args: argparse.Namespace) -> int:
+    rows = workspaces.rows(config.load(), args.node, args.all)
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    if not rows:
+        print("no workspace mappings; add one with: agent-keys workspace set [--node <node>] <path> <tool> <cred>")
+    for row in rows:
+        node = f"{row['node']}: " if row["node"] else ""
+        print(f"{node}{row['path']}  {row['tool']} = {row['credential']}  ({row['source']})")
     return 0
 
 
@@ -988,9 +1091,33 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("node")
     q.add_argument("--yes", action="store_true")
     q.set_defaults(func=cmd_node_rm)
-    q = nsub.add_parser("sync", help="copy a node's granted credentials to it over ssh")
-    q.add_argument("node")
+    q = nsub.add_parser("sync", help="copy a node's granted and mapped credentials and its workspace mappings over ssh")
+    q.add_argument("node", nargs="?")
+    q.add_argument("--all", action="store_true", help="sync every enrolled node")
+    q.add_argument("--json", action="store_true", help="print each node's result as JSON")
     q.set_defaults(func=cmd_node_sync)
+
+    p = sub.add_parser("workspace", help="the credential a tool uses under a directory, here or on a node")
+    wsub = p.add_subparsers(dest="workspace_command", metavar="<action>", required=True)
+    node_help = "a node's mapping, deployed with agent-keys node sync (default: this machine)"
+    path_help = "the directory, absolute or ~/... (quote it so your shell keeps the ~)"
+    q = wsub.add_parser("set", help="map a tool to a credential under a directory ('none' keeps the tool's own login)")
+    q.add_argument("path", help=path_help)
+    q.add_argument("tool")
+    q.add_argument("credential")
+    q.add_argument("--node", help=node_help)
+    q.set_defaults(func=cmd_workspace_set)
+    q = wsub.add_parser("unset", help="remove a tool's mapping, or every mapping of the directory")
+    q.add_argument("path", help=path_help)
+    q.add_argument("tool", nargs="?")
+    q.add_argument("--node", help=node_help)
+    q.set_defaults(func=cmd_workspace_unset)
+    q = wsub.add_parser("list", help="list mappings: this machine's own and synced ones, one node's, or --all")
+    where = q.add_mutually_exclusive_group()
+    where.add_argument("--node", help="the mappings declared for this node")
+    where.add_argument("--all", action="store_true", help="this machine's and every node's mappings")
+    q.add_argument("--json", action="store_true")
+    q.set_defaults(func=cmd_workspace_list)
     return parser
 
 

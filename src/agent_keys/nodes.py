@@ -1,19 +1,22 @@
 """Other machines that may use some of your credentials.
 
 An enrolled node has its own age identity. Granting it a credential re-encrypts that credential to the node's
-recipient as well as yours; `sync` copies only the granted credentials (and the user providers they need) to the
-node over ssh, and removes credentials it synced earlier that are no longer granted.
+recipient as well as yours; `sync` copies only the granted credentials and those its workspace mappings name (and
+the user providers they need) to the node over ssh, writes the mappings to the node's workspaces.d/<hub>.toml,
+installs shims for the mapped tools, and removes credentials it synced earlier that are no longer needed.
 """
 
 import io
 import re
+import shlex
 import socket
 import subprocess
 import tarfile
 import time
 from collections.abc import Callable
+from dataclasses import dataclass, field
 
-from . import config, identity, providers, store, tomlw
+from . import config, identity, providers, store, tomlw, workspaces
 from .config import Config, Node
 from .errors import AgentKeysError, UsageError
 
@@ -75,31 +78,38 @@ def _reencrypt(cfg: Config, names: list[str]) -> None:
         store.reencrypt(name, cfg, ident)
 
 
+def reencrypt_changed(cfg: Config, node: Node, before: set[str]) -> None:
+    """Re-encrypt the credentials a change of the node's grants or mappings added or dropped."""
+    if node.recipient:
+        changed = before ^ node.synced_credentials()
+        _reencrypt(cfg, sorted(n for n in changed if store.exists(n)))
+
+
 def grant(cfg: Config, node_name: str, names: list[str]) -> list[str]:
     node = get(cfg, node_name)
     for name in names:
         store.load_meta(name)
     added = [n for n in names if n not in node.credentials]
+    before = node.synced_credentials()
     node.credentials = sorted(set(node.credentials) | set(names))
     config.save(cfg)
-    if node.recipient:
-        _reencrypt(cfg, added)
+    reencrypt_changed(cfg, node, before)
     return added
 
 
 def revoke(cfg: Config, node_name: str, names: list[str]) -> list[str]:
     node = get(cfg, node_name)
     removed = [n for n in names if n in node.credentials]
+    before = node.synced_credentials()
     node.credentials = [n for n in node.credentials if n not in names]
     config.save(cfg)
-    if node.recipient:
-        _reencrypt(cfg, [n for n in removed if store.exists(n)])
+    reencrypt_changed(cfg, node, before)
     return removed
 
 
 def remove(cfg: Config, node_name: str) -> list[str]:
     node = get(cfg, node_name)
-    names = list(node.credentials)
+    names = sorted(node.synced_credentials())
     del cfg.nodes[node_name]
     config.save(cfg)
     if node.recipient:
@@ -119,10 +129,19 @@ def _add_file(tar: tarfile.TarFile, name: str, data: bytes) -> None:
     tar.addfile(info, io.BytesIO(data))
 
 
+def _workspaces_file(hub: str, node: Node) -> bytes:
+    doc = {"hub": hub, "node": node.name, "workspaces": config.workspaces_toml(node.workspaces)}
+    return tomlw.dumps(doc).encode()
+
+
+def _shim_tools(node: Node) -> list[str]:
+    return sorted({tool for tools in node.workspaces.values() for tool, cred in tools.items() if cred != "none"})
+
+
 def build_sync(cfg: Config, node: Node) -> tuple[str, bytes, list[str]]:
     """Return the remote script, the tar payload, and the credentials it carries."""
     hub = hub_name()
-    names = sorted(n for n in node.credentials if store.exists(n))
+    names = sorted(n for n in node.synced_credentials() if store.exists(n))
     stale = [n for n in names if node.name not in store.load_meta(n).recipients]
     if stale:
         _reencrypt(cfg, stale)
@@ -140,7 +159,22 @@ def build_sync(cfg: Config, node: Node) -> tuple[str, bytes, list[str]]:
         for filename, data in sorted(user_providers.items()):
             _add_file(tar, f"providers.d/{filename}", data)
         _add_file(tar, "manifest", ("\n".join(names) + "\n").encode() if names else b"")
+        if any(node.workspaces.values()):
+            _add_file(tar, "workspaces.toml", _workspaces_file(hub, node))
     keep = " ".join(names)
+    mappings = sum(len(t) for t in node.workspaces.values())
+    shim_tools = _shim_tools(node)
+    shims = ""
+    if shim_tools:
+        # A login shell, so the PATH check in `shim install` sees what the user's shells and agents see.
+        install = (
+            'PATH="$PATH:$HOME/.local/bin"; if command -v agent-keys >/dev/null 2>&1; '
+            f"then agent-keys shim install {' '.join(shim_tools)}; "
+            'else echo "warning: agent-keys is not on PATH on this node; install it to get the shims" >&2; fi'
+        )
+        shims = (
+            f'"${{SHELL:-/bin/sh}}" -lc {shlex.quote(install)} </dev/null || echo "warning: shim install failed" >&2'
+        )
     script = f"""set -eu
 umask 077
 cfg="${{AGENT_KEYS_CONFIG_DIR:-${{XDG_CONFIG_HOME:-$HOME/.config}}/agent-keys}}"
@@ -163,6 +197,17 @@ for f in "$tmp"/creds/* "$tmp"/providers.d/*; do
   case "$f" in *"/providers.d/"*) mv -f "$f" "$cfg/providers.d/" ;; *) mv -f "$f" "$data/creds/" ;; esac
 done
 mv -f "$tmp/manifest" "$manifest"
+ws="$cfg/{workspaces.SYNCED_DIR}/{hub}.toml"
+if [ -f "$tmp/workspaces.toml" ]; then
+  mkdir -p "$cfg/{workspaces.SYNCED_DIR}"
+  chmod 700 "$cfg/{workspaces.SYNCED_DIR}"
+  mv -f "$tmp/workspaces.toml" "$ws"
+  echo "workspace mappings: {mappings}"
+elif [ -f "$ws" ]; then
+  rm -f "$ws"
+  echo "removed the workspace mappings from {hub}"
+fi
+{shims}
 if [ ! -e "$cfg/identity.txt" ] && [ ! -e "$cfg/identity.age" ]; then
   echo "warning: no identity on this node; run: agent-keys init --passphrase" >&2
 fi
@@ -171,7 +216,18 @@ echo "synced {len(names)} credential(s) from {hub}"
     return script, buffer.getvalue(), names
 
 
-def sync(cfg: Config, node_name: str, runner: Runner | None = None) -> str:
+@dataclass
+class SyncResult:
+    node: str
+    ok: bool = False
+    credentials: list[str] = field(default_factory=list)
+    workspaces: int = 0
+    removed: list[str] = field(default_factory=list)
+    output: str = ""
+    error: str = ""
+
+
+def sync(cfg: Config, node_name: str, runner: Runner | None = None) -> SyncResult:
     node = get(cfg, node_name)
     if node.trust != "enrolled":
         hint = "use runas --on" if node.trust == "push" else "it fetches credentials from the broker"
@@ -180,17 +236,36 @@ def sync(cfg: Config, node_name: str, runner: Runner | None = None) -> str:
         if not node.ssh:
             raise AgentKeysError(f"node {node.name!r} has no ssh alias; set one with: agent-keys node add ... --ssh")
         runner = ssh_runner(node.ssh)
-    script, payload, _ = build_sync(cfg, node)
+    script, payload, names = build_sync(cfg, node)
     proc = runner(script, payload)
     out = proc.stdout.decode(errors="replace").strip()
     err = proc.stderr.decode(errors="replace").strip()
     if proc.returncode != 0:
         raise AgentKeysError(f"sync to {node.name} failed: {err.splitlines()[-1] if err else proc.returncode}")
-    return "\n".join(x for x in (out, err) if x)
+    missing = sorted(node.synced_credentials() - set(names))
+    lines = [x for x in (out, err) if x]
+    lines += [f"warning: {n} is granted or mapped to {node.name} but not in this store; not synced" for n in missing]
+    removed = [line[len("removed ") :] for line in out.splitlines() if re.fullmatch(r"removed [a-z0-9._-]+", line)]
+    return SyncResult(
+        node=node.name,
+        ok=True,
+        credentials=names,
+        workspaces=sum(len(t) for t in node.workspaces.values()),
+        removed=removed,
+        output="\n".join(lines),
+    )
+
+
+def sync_targets(cfg: Config) -> list[str]:
+    """The nodes `node sync --all` visits: every enrolled node (push and broker nodes store nothing)."""
+    return sorted(name for name, node in cfg.nodes.items() if node.trust == "enrolled")
 
 
 def describe(node: Node) -> str:
     target = node.ssh or "-"
     recipient = (node.recipient[:12] + "...") if node.recipient else "-"
     creds = ", ".join(node.credentials) or "-"
-    return f"{node.name:16} {node.trust:9} ssh: {target:16} recipient: {recipient:15} credentials: {creds}"
+    line = f"{node.name:16} {node.trust:9} ssh: {target:16} recipient: {recipient:15} credentials: {creds}"
+    if mapped := sum(len(t) for t in node.workspaces.values()):
+        line += f"  workspace mappings: {mapped}"
+    return line

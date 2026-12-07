@@ -239,18 +239,21 @@ def run(opts: Options) -> int:
     command = opts.command[0]
     tool = opts.tool or tools.tool_for_command(command, cfg)
     if opts.on:
-        name, source = opts.credential, "explicit"
+        name, source, mapping = opts.credential, "explicit", None
         if not name:
-            name, source = defaults.resolve(tool, Path.cwd(), cfg)
+            name, source, mapping = defaults.resolve_mapping(tool, Path.cwd(), cfg)
         if not name:
             raise UsageError(f"--on needs a credential and {tool or 'the command'} has no default ({source})")
+        defaults.require_mapped(tool, name, mapping, cfg)
         return run_remote(opts, cfg, tool, name, source)
     executable = tools.find_executable(command, defaults.shim_dirs(cfg))
     if defaults.is_shim(executable):
         raise AgentKeysError(f"{executable} is an agent-keys shim outside the shim directory; remove it from PATH")
-    name, source = opts.credential, "explicit"
+    name, source, mapping = opts.credential, "explicit", None
     if not name and not opts.none:
-        name, source = defaults.resolve(tool, Path.cwd(), cfg)
+        name, source, mapping = defaults.resolve_mapping(tool, Path.cwd(), cfg)
+    if name:
+        defaults.require_mapped(tool, name, mapping, cfg)
 
     if not name:
         if not (opts.none or opts.shim):
