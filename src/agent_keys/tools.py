@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 
+from . import workspaces
 from .config import Config
 from .errors import AgentKeysError
 
@@ -16,7 +17,9 @@ BUILTIN_TOOLS: dict[str, list[str]] = {
 
 
 def table(cfg: Config) -> dict[str, list[str]]:
+    """Built-in tools, then those a hub synced with its workspace mappings, then this machine's [tools]."""
     merged = {k: list(v) for k, v in BUILTIN_TOOLS.items()}
+    merged.update(workspaces.synced_tools())
     merged.update({k: list(v) for k, v in cfg.tools.items()})
     return merged
 

@@ -85,6 +85,20 @@ def synced() -> list[Mapping]:
     return result
 
 
+def synced_tools() -> dict[str, list[str]]:
+    """Tool definitions (tool = executables) that hubs deployed with their mappings."""
+    directory = synced_dir()
+    result: dict[str, list[str]] = {}
+    for file in sorted(directory.glob("*.toml")) if directory.is_dir() else []:
+        try:
+            raw = tomllib.loads(file.read_text())
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            raise AgentKeysError(f"{file}: {exc}") from None
+        for tool, executables in raw.get("tools", {}).items():
+            result.setdefault(tool, [str(e) for e in executables])
+    return result
+
+
 def local(cfg: Config) -> list[Mapping]:
     """This machine's mappings: its own config first, so they win over synced ones for the same path."""
     return [Mapping(path, tools) for path, tools in cfg.workspaces.items()] + synced()

@@ -89,6 +89,8 @@ Add your own in `~/.config/agent-keys/config.toml`:
 mytool = ["mytool", "mytool-beta"]
 ```
 
+A hub's definition reaches a node with the node's workspace mappings that use the tool (`agent-keys node sync`).
+
 When the command is a known tool and the provider has no `[tools.<tool>]` table, runas refuses to run it unless
 `--env VAR` names a variable for the secret. This keeps a tool from silently falling back to its own login
 while you believe it uses the credential you named. A provider that should apply its generic `[env]` to a

@@ -60,6 +60,8 @@ agent-keys node sync lab-1
   credential for the node as soon as the mapping is set.
 - Sync writes the node's mappings to `~/.config/agent-keys/workspaces.d/<hub>.toml` on the node and rewrites it
   every time. Mappings in the node's own `config.toml` win over it for the same path.
+- A mapped tool defined in the hub's `[tools]` travels in the same file, so the node knows its executables
+  without its own `[tools]` entry; one in the node's `config.toml` wins.
 - Sync runs `agent-keys shim install <tools>` on the node in a login shell for the mapped tools. When the shim
   directory is not on that shell's `PATH`, it prints the line to add (`~/.zshenv` for zsh, `~/.profile` for bash
   and sh); it never edits shell files.
