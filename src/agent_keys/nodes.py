@@ -154,8 +154,13 @@ def _add_file(tar: tarfile.TarFile, name: str, data: bytes) -> None:
     tar.addfile(info, io.BytesIO(data))
 
 
-def _workspaces_file(hub: str, node: Node) -> bytes:
-    doc = {"hub": hub, "node": node.name, "workspaces": config.workspaces_toml(node.workspaces)}
+def _workspaces_file(cfg: Config, hub: str, node: Node) -> bytes:
+    doc: dict = {"hub": hub, "node": node.name}
+    mapped = {tool for tools in node.workspaces.values() for tool in tools}
+    # Tools defined in the hub's [tools] travel with the mappings, so the node knows their executables.
+    if defined := {tool: list(cfg.tools[tool]) for tool in sorted(mapped) if tool in cfg.tools}:
+        doc["tools"] = defined
+    doc["workspaces"] = config.workspaces_toml(node.workspaces)
     return tomlw.dumps(doc).encode()
 
 
@@ -186,7 +191,7 @@ def build_sync(cfg: Config, node: Node) -> tuple[str, bytes, list[str]]:
             _add_file(tar, f"providers.d/{filename}", data)
         _add_file(tar, "manifest", ("\n".join(names) + "\n").encode() if names else b"")
         if any(node.workspaces.values()):
-            _add_file(tar, "workspaces.toml", _workspaces_file(hub, node))
+            _add_file(tar, "workspaces.toml", _workspaces_file(cfg, hub, node))
     keep = " ".join(names)
     mappings = sum(len(t) for t in node.workspaces.values())
     shim_tools = _shim_tools(node)

@@ -402,3 +402,30 @@ class NodeWorkspaceTest(IsolatedTestCase):
         self.sync()
         self.assertFalse((self.remote / ".local/share/agent-keys/creds/alice-gw.age").exists())
         self.assertEqual(broker.serve("lab", "get alice-gw")[0], 0)
+
+    def test_custom_tools_travel_with_their_mappings(self):
+        (self.tmp / "config" / "providers.d" / "tp.toml").write_text(
+            'name = "tp"\nkind = "llm"\n\n[env]\nTP_KEY = "{secret}"\n\n[tools.mytool]\n'
+        )
+        self.add_cred("tp-cred", "tp")
+        cfg = config.load()
+        cfg.tools["mytool"] = ["mytool", "mytool-beta"]
+        config.save(cfg)
+        code, _, err = self.cli("workspace", "set", "--node", "lab", "~/workspaces/project", "mytool", "tp-cred")
+        self.assertEqual(code, 0, err)
+
+        result = self.sync()
+        self.assertNotIn("unknown tool", result.output)
+        synced = self.remote / ".config/agent-keys/workspaces.d" / f"{nodes.hub_name()}.toml"
+        self.assertIn('mytool = ["mytool", "mytool-beta"]', synced.read_text())
+        shims = self.remote / ".local/share/agent-keys/shims"
+        self.assertTrue((shims / "mytool").exists() and (shims / "mytool-beta").exists(), result.output)
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "bin" / "agent-keys"), "default", "list", "--json"],
+            cwd=self.project,
+            env=self.remote_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual({r["tool"]: r for r in json.loads(proc.stdout)}["mytool"]["credential"], "tp-cred")
